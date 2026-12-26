@@ -409,26 +409,66 @@
         const st = res.data || {};
         this.scannerStatus = st;
         const connected = Boolean(st.d435i_connected);
-
-        this.el.d435iPill.classList.remove('status-ok', 'status-warn', 'status-err', 'status-unknown');
-        if (connected) {
-          this.el.d435iPill.classList.add('status-ok');
-          this.el.d435iText.textContent = st.device_name || 'Connected';
-          this.el.bannerNoCamera.classList.add('hidden');
-        } else {
-          this.el.d435iPill.classList.add('status-warn');
-          this.el.d435iText.textContent = 'Not Detected';
-          const detail = st.detail || 'Intel RealSense D435i not detected on USB 3.0.';
-          this.el.bannerNoCameraMsg.textContent =
-            detail + ' Load the deterministic 3D Sample Studio Room to explore immediately.';
-          this.el.bannerNoCamera.classList.remove('hidden');
-        }
+        this._syncCameraStatusUI();
         if (showToast) {
-          this.toast(connected ? 'Intel RealSense D435i detected.' : (st.detail || 'D435i not detected.'), connected ? 'ok' : 'amber');
+          const activeSource = this._getActiveScanSource();
+          if (connected) {
+            this.toast('Intel RealSense D435i detected.', 'ok');
+          } else if (activeSource === 'android_d435i') {
+            this.toast('Android D435i scan active.', 'ok');
+          } else if (this._isRealScanSource(activeSource)) {
+            this.toast('3D room scan active.', 'ok');
+          } else {
+            this.toast(st.detail || 'D435i not detected.', 'amber');
+          }
         }
       } catch (_e) {
+        this.el.d435iPill.classList.remove('status-ok', 'status-warn', 'status-err', 'status-unknown');
         this.el.d435iPill.classList.add('status-err');
         this.el.d435iText.textContent = 'Error';
+      }
+    }
+
+    _getActiveScanSource() {
+      const sc = this.currentScene;
+      if (!sc) return '';
+      return String(sc.source || (sc.meta && sc.meta.source) || '').toLowerCase().trim();
+    }
+
+    _isRealScanSource(source) {
+      const s = String(source || '').toLowerCase().trim();
+      return s === 'android_d435i' || s === 'realsense_d435i' || (Boolean(s) && s !== 'sample_room' && s !== 'unknown');
+    }
+
+    _syncCameraStatusUI() {
+      const st = this.scannerStatus || {};
+      const connected = Boolean(st.d435i_connected);
+      const activeSource = this._getActiveScanSource();
+
+      if (!this.scannerStatus && !this._isRealScanSource(activeSource)) {
+        return;
+      }
+
+      this.el.d435iPill.classList.remove('status-ok', 'status-warn', 'status-err', 'status-unknown');
+      if (connected) {
+        this.el.d435iPill.classList.add('status-ok');
+        this.el.d435iText.textContent = st.device_name || 'Connected';
+        this.el.bannerNoCamera.classList.add('hidden');
+      } else if (activeSource === 'android_d435i') {
+        this.el.d435iPill.classList.add('status-ok');
+        this.el.d435iText.textContent = 'Android Scan Active';
+        this.el.bannerNoCamera.classList.add('hidden');
+      } else if (this._isRealScanSource(activeSource)) {
+        this.el.d435iPill.classList.add('status-ok');
+        this.el.d435iText.textContent = '3D Scan Active';
+        this.el.bannerNoCamera.classList.add('hidden');
+      } else {
+        this.el.d435iPill.classList.add('status-warn');
+        this.el.d435iText.textContent = 'Not Detected';
+        const detail = st.detail || 'Intel RealSense D435i not detected on USB 3.0.';
+        this.el.bannerNoCameraMsg.textContent =
+          detail + ' Load the deterministic 3D Sample Studio Room to explore immediately.';
+        this.el.bannerNoCamera.classList.remove('hidden');
       }
     }
 
@@ -536,7 +576,9 @@
           this.el.sceneMetaBadge.textContent = 'No Scan';
           return;
         }
-        const sceneObj = payload.scene || payload;
+        const sceneObj = payload.scene
+          ? Object.assign({}, payload.scene, payload.avatar_pose ? { avatar_pose: payload.avatar_pose } : {})
+          : payload;
         this._applyLoadedScene(sceneObj);
       } catch (_e) {}
     }
@@ -561,6 +603,9 @@
       this.el.teleObjectCount.textContent = String(objectsList.length);
       this._renderRoomObjectChips(objectsList);
 
+      // Update camera status badge / hide no-camera warning when a real scan (e.g. android_d435i) is active
+      this._syncCameraStatusUI();
+
       // Show laptop dock pill once a scene with a virtual laptop exists
       this.el.laptopDockPill.classList.remove('hidden');
     }
@@ -574,10 +619,30 @@
         return;
       }
 
-      // Quick Virtual Laptop browse chip
+      const isLaptopObject = (obj) => {
+        if (!obj) return false;
+        const normName = String(obj.name || '').toLowerCase().trim();
+        const normLabel = String(obj.label || '').toLowerCase().trim();
+        const normId = String(obj.id || '').toLowerCase().trim();
+        return (
+          normName === 'laptop' ||
+          normName === 'virtual laptop' ||
+          normLabel === 'laptop' ||
+          normLabel === 'virtual laptop' ||
+          normId === 'laptop' ||
+          normId === 'obj_laptop'
+        );
+      };
+
+      const matchedLaptopObj = objects.find(isLaptopObject);
+
+      // Quick Virtual Laptop browse chip (deduplicated against any 'laptop' object entry)
       const lapChip = document.createElement('button');
       lapChip.type = 'button';
       lapChip.className = 'obj-chip obj-chip-laptop';
+      lapChip.dataset.objectId = matchedLaptopObj
+        ? String(matchedLaptopObj.id || matchedLaptopObj.name || 'laptop').toLowerCase()
+        : 'laptop';
       lapChip.innerHTML = '<span>Virtual Laptop</span><span class="obj-chip-dist">Browse</span>';
       lapChip.addEventListener('click', () => {
         this.sendChat('Walk to the laptop, open it, and search Intel RealSense D435i spatial AI');
@@ -585,6 +650,7 @@
       wrap.appendChild(lapChip);
 
       objects.forEach((obj) => {
+        if (isLaptopObject(obj)) return;
         const name = obj.name || obj.label || obj.id || 'object';
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -947,8 +1013,7 @@
       }
 
       if (type === 'scene_updated') {
-        this._fetchScans();
-        this._fetchCurrentScene();
+        this._handleSceneUpdated(ev);
         return;
       }
 
@@ -969,6 +1034,19 @@
         }
         this.el.btnSend.disabled = false;
       }
+    }
+
+    _handleSceneUpdated(ev) {
+      const scanId = (ev && ev.scan_id) || '';
+      this._sceneUpdateChain = (this._sceneUpdateChain || Promise.resolve()).then(async () => {
+        await this._fetchScans();
+        await this._fetchCurrentScene();
+        const resolvedId = scanId || (this.currentScene && this.currentScene.scan_id) || 'active';
+        this._appendFeed('SCENE', 'Loaded new 3D scan (' + resolvedId + ')', 'path');
+        this.toast('Loaded new 3D scan (' + resolvedId + ')', 'ok');
+        this.scene.setCameraMode('overview');
+      }).catch(() => {});
+      return this._sceneUpdateChain;
     }
 
     _handleLaptopScreenEvent(ev) {

@@ -71,6 +71,68 @@ jobs:
           sed -i 's/OPTION_SAFETY_MODE(96);/OPTION_SAFETY_MODE(96),/' \
             "${LRS_ANDROID}/librealsense/src/main/java/com/intel/realsense/librealsense/Option.java"
 
+          # Patch upstream UsbUtilities.java & Enumerator.java for Android 14/15 (targetSdk 35) USB permissions:
+          # 1. Explicit package-scoped Intent + FLAG_MUTABLE|FLAG_UPDATE_CURRENT on API 31+ so UsbManager preserves EXTRA_PERMISSION_GRANTED / EXTRA_DEVICE
+          # 2. Check EXTRA_PERMISSION_GRANTED on ACTION_USB_PERMISSION so tapping Deny does not cause an infinite permission loop
+          python3 - "${LRS_ANDROID}/librealsense/src/main/java/com/intel/realsense/librealsense" <<'PYEOF'
+          import pathlib, sys
+
+          base = pathlib.Path(sys.argv[1])
+
+          usb_utils_path = base / "UsbUtilities.java"
+          usb_src = usb_utils_path.read_text(encoding="utf-8")
+          old_pi = "PendingIntent pi = PendingIntent.getBroadcast(context, 0, new Intent(UsbUtilities.ACTION_USB_PERMISSION), PendingIntent.FLAG_IMMUTABLE);"
+          new_pi = (
+              "Intent permIntent = new Intent(UsbUtilities.ACTION_USB_PERMISSION);\n"
+              "            permIntent.setPackage(context.getPackageName());\n"
+              "            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;\n"
+              "            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {\n"
+              "                piFlags |= PendingIntent.FLAG_MUTABLE;\n"
+              "            }\n"
+              "            PendingIntent pi = PendingIntent.getBroadcast(context, 0, permIntent, piFlags);"
+          )
+          assert old_pi in usb_src, f"Expected PendingIntent line not found in {usb_utils_path}"
+          usb_utils_path.write_text(usb_src.replace(old_pi, new_pi, 1), encoding="utf-8")
+
+          enum_path = base / "Enumerator.java"
+          enum_src = enum_path.read_text(encoding="utf-8")
+          old_switch = (
+              "            switch(action){\n"
+              "                case UsbManager.ACTION_USB_DEVICE_ATTACHED:\n"
+              "                case UsbUtilities.ACTION_USB_PERMISSION:\n"
+              "                    onDeviceAttach(context);\n"
+              "                    break;\n"
+              "                case UsbManager.ACTION_USB_DEVICE_DETACHED:\n"
+              "                    onDeviceDetach();\n"
+              "                    break;\n"
+              "            }"
+          )
+          new_switch = (
+              "            if (action == null) {\n"
+              "                return;\n"
+              "            }\n"
+              "            switch(action){\n"
+              "                case UsbManager.ACTION_USB_DEVICE_ATTACHED:\n"
+              "                    onDeviceAttach(context);\n"
+              "                    break;\n"
+              "                case UsbUtilities.ACTION_USB_PERMISSION:\n"
+              "                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {\n"
+              "                        onDeviceAttach(context);\n"
+              "                    } else {\n"
+              "                        Log.w(TAG, \"USB permission denied by user\");\n"
+              "                    }\n"
+              "                    break;\n"
+              "                case UsbManager.ACTION_USB_DEVICE_DETACHED:\n"
+              "                    onDeviceDetach();\n"
+              "                    break;\n"
+              "            }"
+          )
+          enum_norm = enum_src.replace("\r\n", "\n")
+          assert old_switch in enum_norm, f"Expected switch block not found in {enum_path}"
+          enum_path.write_text(enum_norm.replace(old_switch, new_switch, 1), encoding="utf-8")
+          print("Patched UsbUtilities.java and Enumerator.java successfully.")
+          PYEOF
+
           # Give Gradle ample heap for AGP 8.9.1 + native build
           sed -i "s/org.gradle.jvmargs=-Xmx1536m/org.gradle.jvmargs=-Xmx4096m/" \
             "${LRS_ANDROID}/gradle.properties"
@@ -82,14 +144,14 @@ jobs:
           fi
           chmod +x gradlew
 
-      - name: Assemble RoomTwin Scanner arm64 Debug APK
+      - name: Assemble RoomTwin Scanner arm64 Release APK
         working-directory: /tmp/librealsense/wrappers/android
         run: |
-          ./gradlew :roomtwin_scanner:assembleDebug --no-daemon --stacktrace
+          ./gradlew :roomtwin_scanner:assembleRelease --no-daemon --stacktrace
 
       - name: Export APK artifact and print SHA-256 checksum
         run: |
-          APK_SRC="/tmp/librealsense/wrappers/android/roomtwin_scanner/build/outputs/apk/debug/roomtwin_scanner-debug.apk"
+          APK_SRC="/tmp/librealsense/wrappers/android/roomtwin_scanner/build/outputs/apk/release/roomtwin_scanner-release.apk"
           APK_DST="${GITHUB_WORKSPACE}/RoomTwin-Scanner-arm64.apk"
           cp "${APK_SRC}" "${APK_DST}"
           ls -lh "${APK_DST}"

@@ -27,7 +27,7 @@
   function disposeObject3D(root) {
     if (!root) return;
     root.traverse((obj) => {
-      if (obj.geometry && typeof obj.geometry.dispose === 'function') {
+      if (!obj.isSprite && obj.geometry && typeof obj.geometry.dispose === 'function') {
         obj.geometry.dispose();
       }
       if (obj.material) {
@@ -1217,7 +1217,7 @@
     loadScene(sceneData) {
       if (!sceneData) return;
 
-      // Clear previous point cloud, boxes, and occupancy grid
+      // Clear previous point cloud, boxes, occupancy grid, and any planned A* path
       [this.pointCloudGroup, this.objectsGroup, this.gridOverlayGroup].forEach((grp) => {
         while (grp.children.length > 0) {
           const child = grp.children[0];
@@ -1225,8 +1225,11 @@
           disposeObject3D(child);
         }
       });
+      this.setPlannedPath([]);
       this._objectEntries.clear();
       this._objectHitMeshes = [];
+      this._highlightedId = null;
+      this._inspectTargetPos = null;
       this._highlightRing.visible = false;
 
       // Determine floor Y
@@ -1265,7 +1268,7 @@
       }
 
       // 5. Sync avatar initial pose if provided
-      const initPose = sceneData.agent_pose || sceneData.default_avatar_pose || null;
+      const initPose = sceneData.avatar_pose || sceneData.agent_pose || sceneData.default_avatar_pose || null;
       if (initPose && Array.isArray(initPose.position)) {
         this.setAvatarPose(initPose.position, initPose.yaw || 0, true);
       } else {

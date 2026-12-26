@@ -14,7 +14,14 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.Display;
+import android.view.KeyEvent;
+import android.view.Surface;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -25,6 +32,10 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.AppCompatButton;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.OnApplyWindowInsetsListener;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import com.intel.realsense.librealsense.Align;
 import com.intel.realsense.librealsense.Colorizer;
@@ -52,6 +63,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends AppCompatActivity implements SensorEventListener {
@@ -75,7 +87,7 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     private static final float[] DEFAULT_POSE_XYZ = new float[]{0.0f, 1.15f, 0.0f};
 
     // UI views
-    private GLRsSurfaceView mGLSurfaceView;
+    private volatile GLRsSurfaceView mGLSurfaceView;
     private TextView mBadgeCameraStatus;
     private EditText mEditBackendUrl;
     private TextView mTxtKeyframeCount;
@@ -88,6 +100,11 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
 
     // Permissions & RealSense SDK handles
     private boolean mPermissionsGranted = false;
+    private volatile boolean mActivityResumed = false;
+    private final ExecutorService mRealSenseExecutor = Executors.newSingleThreadExecutor();
+    private final Object mNativeHandlesLock = new Object();
+    private boolean mStreamLoopActive = false;
+    private boolean mPendingNativeClose = false;
     private RsContext mRsContext;
     private Pipeline mPipeline;
     private Align mAlign;
@@ -146,6 +163,8 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         String savedUrl = prefs.getString(KEY_BACKEND_URL, IngestClient.DEFAULT_BACKEND_URL);
         mEditBackendUrl.setText(savedUrl);
 
+        setupWindowInsets();
+        setupUrlEditor();
         setupImuSensors();
         setupButtons();
 
@@ -155,6 +174,84 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, PERMISSIONS_REQUEST_CAMERA);
         } else {
             mPermissionsGranted = true;
+        }
+    }
+
+    private void setupWindowInsets() {
+        final View rootView = findViewById(R.id.rootLayout);
+        final View topHudBar = findViewById(R.id.topHudBar);
+        final View bottomControlBar = findViewById(R.id.bottomControlBar);
+        if (rootView == null || topHudBar == null || bottomControlBar == null) {
+            return;
+        }
+
+        final ViewGroup.MarginLayoutParams topLpInit = (ViewGroup.MarginLayoutParams) topHudBar.getLayoutParams();
+        final int topBaseStart = topLpInit.getMarginStart();
+        final int topBaseTop = topLpInit.topMargin;
+        final int topBaseEnd = topLpInit.getMarginEnd();
+
+        final ViewGroup.MarginLayoutParams bottomLpInit = (ViewGroup.MarginLayoutParams) bottomControlBar.getLayoutParams();
+        final int bottomBaseStart = bottomLpInit.getMarginStart();
+        final int bottomBaseEnd = bottomLpInit.getMarginEnd();
+        final int bottomBaseBottom = bottomLpInit.bottomMargin;
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootView, new OnApplyWindowInsetsListener() {
+            @NonNull
+            @Override
+            public WindowInsetsCompat onApplyWindowInsets(@NonNull View v, @NonNull WindowInsetsCompat windowInsets) {
+                Insets insets = windowInsets.getInsets(
+                        WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                );
+                boolean isRtl = ViewCompat.getLayoutDirection(v) == ViewCompat.LAYOUT_DIRECTION_RTL;
+                int insetStart = isRtl ? insets.right : insets.left;
+                int insetEnd = isRtl ? insets.left : insets.right;
+
+                ViewGroup.MarginLayoutParams topLp = (ViewGroup.MarginLayoutParams) topHudBar.getLayoutParams();
+                topLp.setMarginStart(topBaseStart + insetStart);
+                topLp.topMargin = topBaseTop + insets.top;
+                topLp.setMarginEnd(topBaseEnd + insetEnd);
+                topHudBar.setLayoutParams(topLp);
+
+                ViewGroup.MarginLayoutParams bottomLp = (ViewGroup.MarginLayoutParams) bottomControlBar.getLayoutParams();
+                bottomLp.setMarginStart(bottomBaseStart + insetStart);
+                bottomLp.setMarginEnd(bottomBaseEnd + insetEnd);
+                bottomLp.bottomMargin = bottomBaseBottom + insets.bottom;
+                bottomControlBar.setLayoutParams(bottomLp);
+
+                return windowInsets;
+            }
+        });
+        ViewCompat.requestApplyInsets(rootView);
+    }
+
+    private void setupUrlEditor() {
+        mEditBackendUrl.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+            @Override
+            public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                boolean isDone = actionId == EditorInfo.IME_ACTION_DONE
+                        || actionId == EditorInfo.IME_ACTION_GO
+                        || actionId == EditorInfo.IME_ACTION_SEND
+                        || (event != null
+                        && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        && event.getAction() == KeyEvent.ACTION_DOWN);
+                if (isDone) {
+                    String saved = readAndPersistBackendUrl();
+                    v.clearFocus();
+                    hideKeyboard(v);
+                    if (!mIsMapping) {
+                        setStatusText("Backend URL saved: " + saved, false);
+                    }
+                    return true;
+                }
+                return false;
+            }
+        });
+    }
+
+    private void hideKeyboard(View view) {
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null && view != null) {
+            imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
         }
     }
 
@@ -234,7 +331,9 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         if (requestCode == PERMISSIONS_REQUEST_CAMERA) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
                 mPermissionsGranted = true;
-                initRealSense();
+                if (mActivityResumed) {
+                    initRealSense();
+                }
             } else {
                 showBannerAndToast("CAMERA permission is required to access Intel RealSense D435i", true);
             }
@@ -244,6 +343,7 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     @Override
     protected void onResume() {
         super.onResume();
+        mActivityResumed = true;
         if (mGLSurfaceView != null) {
             mGLSurfaceView.onResume();
         }
@@ -256,6 +356,8 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     @Override
     protected void onPause() {
         super.onPause();
+        mActivityResumed = false;
+        mIsStreaming = false;
         unregisterImuSensors();
         releaseRealSense();
         if (mGLSurfaceView != null) {
@@ -266,10 +368,40 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        mActivityResumed = false;
         mIsMapping = false;
+        mIsStreaming = false;
         mNetworkExecutor.shutdownNow();
-        if (mGLSurfaceView != null) {
-            mGLSurfaceView.close();
+        final GLRsSurfaceView glView = mGLSurfaceView;
+        mGLSurfaceView = null;
+        if (!mRealSenseExecutor.isShutdown()) {
+            try {
+                mRealSenseExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        releaseRealSenseInternal();
+                        if (glView != null) {
+                            try {
+                                glView.close();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                });
+            } catch (RejectedExecutionException ignored) {
+                if (glView != null) {
+                    try {
+                        glView.close();
+                    } catch (Exception ignored2) {
+                    }
+                }
+            }
+            mRealSenseExecutor.shutdown();
+        } else if (glView != null) {
+            try {
+                glView.close();
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -325,11 +457,27 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             return;
         }
 
-        // Remap for landscape camera pointing forward away from the user
+        // Remap camera-forward coordinate system according to current display rotation
+        int axisX;
+        int axisY;
+        switch (getDisplayRotation()) {
+            case Surface.ROTATION_90:
+                axisX = SensorManager.AXIS_Z;
+                axisY = SensorManager.AXIS_MINUS_X;
+                break;
+            case Surface.ROTATION_270:
+                axisX = SensorManager.AXIS_MINUS_Z;
+                axisY = SensorManager.AXIS_X;
+                break;
+            default:
+                axisX = SensorManager.AXIS_X;
+                axisY = SensorManager.AXIS_Z;
+                break;
+        }
         SensorManager.remapCoordinateSystem(
                 mRotationMatrix,
-                SensorManager.AXIS_X,
-                SensorManager.AXIS_Z,
+                axisX,
+                axisY,
                 mRemappedMatrix
         );
         SensorManager.getOrientation(mRemappedMatrix, mOrientationAngles);
@@ -360,6 +508,21 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         // No-op
     }
 
+    @SuppressWarnings("deprecation")
+    private int getDisplayRotation() {
+        Display display = null;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display = getDisplay();
+        }
+        if (display == null) {
+            WindowManager wm = getWindowManager();
+            if (wm != null) {
+                display = wm.getDefaultDisplay();
+            }
+        }
+        return (display != null) ? display.getRotation() : Surface.ROTATION_90;
+    }
+
     private static float wrapAngleDeg(float deg) {
         float wrapped = deg % 360.0f;
         if (wrapped > 180.0f) {
@@ -375,83 +538,181 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     private final DeviceListener mDeviceListener = new DeviceListener() {
         @Override
         public void onDeviceAttach() {
-            updateCameraUi(true);
-            startStreaming();
+            // Dispatch asynchronously so DeviceWatcher monitor never nests with MainActivity/RealSense locks
+            if (mRealSenseExecutor.isShutdown()) {
+                return;
+            }
+            try {
+                mRealSenseExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!mActivityResumed || mRsContext == null) {
+                            return;
+                        }
+                        updateCameraUi(true);
+                        startStreamingInternal();
+                    }
+                });
+            } catch (RejectedExecutionException ignored) {
+            }
         }
 
         @Override
         public void onDeviceDetach() {
-            stopStreaming();
-            updateCameraUi(false);
+            if (mRealSenseExecutor.isShutdown()) {
+                return;
+            }
+            try {
+                mRealSenseExecutor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        stopStreamingInternal();
+                        updateCameraUi(false);
+                    }
+                });
+            } catch (RejectedExecutionException ignored) {
+            }
         }
     };
 
-    private synchronized void initRealSense() {
-        if (mRsContext != null) {
+    private void initRealSense() {
+        if (mRealSenseExecutor.isShutdown()) {
             return;
         }
         try {
+            mRealSenseExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    initRealSenseInternal();
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private void releaseRealSense() {
+        if (mRealSenseExecutor.isShutdown()) {
+            return;
+        }
+        try {
+            mRealSenseExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    releaseRealSenseInternal();
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private void initRealSenseInternal() {
+        if (!mActivityResumed || mRsContext != null) {
+            return;
+        }
+        RsContext ctx = null;
+        Pipeline pipeline = null;
+        Align align = null;
+        Colorizer colorizer = null;
+        try {
             RsContext.init(getApplicationContext());
-            mRsContext = new RsContext();
-            mRsContext.setDevicesChangedCallback(mDeviceListener);
+            ctx = new RsContext();
+            pipeline = new Pipeline();
+            align = new Align(StreamType.COLOR);
+            colorizer = new Colorizer();
 
-            mPipeline = new Pipeline();
-            mAlign = new Align(StreamType.COLOR);
-            mColorizer = new Colorizer();
+            synchronized (mNativeHandlesLock) {
+                mPipeline = pipeline;
+                mAlign = align;
+                mColorizer = colorizer;
+            }
+            mRsContext = ctx;
+            // Register callback outside any streaming/native-handle lock to avoid AB-BA deadlock with DeviceWatcher
+            ctx.setDevicesChangedCallback(mDeviceListener);
 
-            try (DeviceList dl = mRsContext.queryDevices()) {
-                if (dl.getDeviceCount() > 0) {
+            try (DeviceList dl = ctx.queryDevices()) {
+                if (dl.getDeviceCount() > 0 && mActivityResumed) {
                     updateCameraUi(true);
-                    startStreaming();
+                    startStreamingInternal();
                 } else {
                     updateCameraUi(false);
                 }
             }
         } catch (Exception e) {
             Log.e(TAG, "RealSense init failed", e);
+            if (mRsContext == null && ctx != null) {
+                try {
+                    ctx.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (mPipeline == null) {
+                closeNativeHandles(align, colorizer, pipeline);
+            }
+            releaseRealSenseInternal();
             updateCameraUi(false);
             setStatusText("RealSense init error: " + e.getMessage(), true);
         }
     }
 
-    private synchronized void releaseRealSense() {
-        stopStreaming();
-        if (mRsContext != null) {
+    private void releaseRealSenseInternal() {
+        // Close RsContext (removing DeviceWatcher listener) outside any lock held by streaming
+        RsContext ctx = mRsContext;
+        mRsContext = null;
+        if (ctx != null) {
             try {
-                mRsContext.close();
+                ctx.close();
             } catch (Exception ignored) {
             }
-            mRsContext = null;
         }
-        if (mAlign != null) {
-            try {
-                mAlign.close();
-            } catch (Exception ignored) {
+
+        stopStreamingInternal();
+
+        Align alignToClose = null;
+        Colorizer colorizerToClose = null;
+        Pipeline pipelineToClose = null;
+        synchronized (mNativeHandlesLock) {
+            if (mStreamLoopActive) {
+                // Defer native handle destruction to streamLoop()'s finally block to prevent UAF/SIGSEGV
+                mPendingNativeClose = true;
+            } else {
+                alignToClose = mAlign;
+                colorizerToClose = mColorizer;
+                pipelineToClose = mPipeline;
             }
             mAlign = null;
-        }
-        if (mColorizer != null) {
-            try {
-                mColorizer.close();
-            } catch (Exception ignored) {
-            }
             mColorizer = null;
+            mPipeline = null;
         }
-        if (mPipeline != null) {
+        closeNativeHandles(alignToClose, colorizerToClose, pipelineToClose);
+    }
+
+    private static void closeNativeHandles(Align align, Colorizer colorizer, Pipeline pipeline) {
+        if (align != null) {
             try {
-                mPipeline.close();
+                align.close();
             } catch (Exception ignored) {
             }
-            mPipeline = null;
+        }
+        if (colorizer != null) {
+            try {
+                colorizer.close();
+            } catch (Exception ignored) {
+            }
+        }
+        if (pipeline != null) {
+            try {
+                pipeline.close();
+            } catch (Exception ignored) {
+            }
         }
     }
 
-    private void configAndStartPipeline() throws Exception {
+    private void configAndStartPipeline(Pipeline pipeline) throws Exception {
         // Prefer 640x480 @ 15fps Z16 + RGB8 (lowers phone USB-C power draw)
         try (Config config = new Config()) {
             config.enableStream(StreamType.DEPTH, -1, STREAM_WIDTH, STREAM_HEIGHT, StreamFormat.Z16, STREAM_FPS);
             config.enableStream(StreamType.COLOR, -1, STREAM_WIDTH, STREAM_HEIGHT, StreamFormat.RGB8, STREAM_FPS);
-            try (PipelineProfile pp = mPipeline.start(config)) {
+            try (PipelineProfile pp = pipeline.start(config)) {
                 readDepthScaleFromProfile(pp);
                 return;
             }
@@ -462,7 +723,7 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         try (Config fallback = new Config()) {
             fallback.enableStream(StreamType.DEPTH, STREAM_WIDTH, STREAM_HEIGHT, StreamFormat.Z16);
             fallback.enableStream(StreamType.COLOR, STREAM_WIDTH, STREAM_HEIGHT, StreamFormat.RGB8);
-            try (PipelineProfile pp = mPipeline.start(fallback)) {
+            try (PipelineProfile pp = pipeline.start(fallback)) {
                 readDepthScaleFromProfile(pp);
             }
         }
@@ -495,24 +756,60 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         }
     }
 
-    private synchronized void startStreaming() {
-        if (mIsStreaming || mPipeline == null) {
-            return;
+    private void startStreamingInternal() {
+        final Pipeline pipeline;
+        final Align align;
+        final Colorizer colorizer;
+        synchronized (mNativeHandlesLock) {
+            if (!mActivityResumed || mIsStreaming || mStreamLoopActive || mPipeline == null || mAlign == null || mColorizer == null) {
+                return;
+            }
+            pipeline = mPipeline;
+            align = mAlign;
+            colorizer = mColorizer;
         }
         try {
-            if (mGLSurfaceView != null) {
-                mGLSurfaceView.clear();
+            GLRsSurfaceView glView = mGLSurfaceView;
+            if (glView != null) {
+                glView.clear();
             }
-            configAndStartPipeline();
+            configAndStartPipeline(pipeline);
+            if (!mActivityResumed) {
+                try {
+                    pipeline.stop();
+                } catch (Exception ignored) {
+                }
+                return;
+            }
+            synchronized (mNativeHandlesLock) {
+                mStreamLoopActive = true;
+                mPendingNativeClose = false;
+            }
             mIsStreaming = true;
-            mStreamingThread = new Thread(new Runnable() {
+            Thread streamThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    streamLoop();
+                    streamLoop(pipeline, align, colorizer);
                 }
             }, "RealSenseStreamThread");
-            mStreamingThread.start();
-            setStatusText(getString(R.string.status_camera_ready), false);
+            mStreamingThread = streamThread;
+            try {
+                streamThread.start();
+            } catch (Throwable startError) {
+                mIsStreaming = false;
+                mStreamingThread = null;
+                synchronized (mNativeHandlesLock) {
+                    mStreamLoopActive = false;
+                }
+                try {
+                    pipeline.stop();
+                } catch (Exception ignored) {
+                }
+                throw startError;
+            }
+            if (!mIsMapping) {
+                setStatusText(getString(R.string.status_camera_ready), false);
+            }
         } catch (Exception e) {
             Log.e(TAG, "Failed to start D435i streaming", e);
             mIsStreaming = false;
@@ -520,58 +817,86 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         }
     }
 
-    private synchronized void stopStreaming() {
-        if (!mIsStreaming) {
-            return;
-        }
+    private void stopStreamingInternal() {
+        boolean wasStreaming = mIsStreaming;
         mIsStreaming = false;
         Thread t = mStreamingThread;
         mStreamingThread = null;
-        if (t != null) {
-            try {
-                t.join(1500L);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
+        Pipeline pipeline;
+        synchronized (mNativeHandlesLock) {
+            pipeline = mPipeline;
         }
-        if (mPipeline != null) {
+        if (t != null) {
+            t.interrupt();
+        }
+        if ((wasStreaming || t != null) && pipeline != null) {
             try {
-                mPipeline.stop();
+                pipeline.stop();
             } catch (Exception e) {
                 Log.w(TAG, "Pipeline stop warning: " + e.getMessage());
             }
         }
-        if (mGLSurfaceView != null) {
-            mGLSurfaceView.clear();
+        if (t != null) {
+            try {
+                t.join(4000L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            if (t.isAlive()) {
+                Log.w(TAG, "RealSenseStreamThread did not exit within 4000ms; deferring native close");
+            }
+        }
+        GLRsSurfaceView glView = mGLSurfaceView;
+        if (glView != null) {
+            glView.clear();
         }
     }
 
-    private void streamLoop() {
-        while (mIsStreaming && !Thread.currentThread().isInterrupted()) {
-            try (FrameSet frames = mPipeline.waitForFrames(1500)) {
-                FrameSet aligned = frames.applyFilter(mAlign);
-                try {
-                    maybeDispatchKeyframe(aligned);
-
-                    FrameSet colorized = aligned.applyFilter(mColorizer);
+    private void streamLoop(Pipeline pipeline, Align align, Colorizer colorizer) {
+        try {
+            while (mIsStreaming && !Thread.currentThread().isInterrupted()) {
+                try (FrameSet frames = pipeline.waitForFrames(1500)) {
+                    if (!mIsStreaming || Thread.currentThread().isInterrupted()) {
+                        break;
+                    }
+                    FrameSet aligned = frames.applyFilter(align);
                     try {
-                        if (mGLSurfaceView != null) {
-                            mGLSurfaceView.upload(colorized);
+                        if (!mIsStreaming || Thread.currentThread().isInterrupted()) {
+                            break;
+                        }
+                        maybeDispatchKeyframe(aligned);
+
+                        FrameSet colorized = aligned.applyFilter(colorizer);
+                        try {
+                            GLRsSurfaceView glView = mGLSurfaceView;
+                            if (glView != null && mIsStreaming) {
+                                glView.upload(colorized);
+                            }
+                        } finally {
+                            if (colorized != null && colorized != aligned && colorized != frames) {
+                                colorized.close();
+                            }
                         }
                     } finally {
-                        if (colorized != null && colorized != aligned && colorized != frames) {
-                            colorized.close();
+                        if (aligned != null && aligned != frames) {
+                            aligned.close();
                         }
                     }
-                } finally {
-                    if (aligned != null && aligned != frames) {
-                        aligned.close();
+                } catch (Exception e) {
+                    if (mIsStreaming) {
+                        Log.w(TAG, "Frame wait/process error: " + e.getMessage());
                     }
                 }
-            } catch (Exception e) {
-                if (mIsStreaming) {
-                    Log.w(TAG, "Frame wait/process error: " + e.getMessage());
-                }
+            }
+        } finally {
+            boolean closeNow;
+            synchronized (mNativeHandlesLock) {
+                mStreamLoopActive = false;
+                closeNow = mPendingNativeClose;
+                mPendingNativeClose = false;
+            }
+            if (closeNow) {
+                closeNativeHandles(align, colorizer, pipeline);
             }
         }
     }
@@ -693,6 +1018,10 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             final float rollDeg = mRollDeg;
             final String backendUrl = mActiveBackendUrl;
 
+            if (mNetworkExecutor.isShutdown()) {
+                mFrameUploadInFlight.set(false);
+                return;
+            }
             mNetworkExecutor.execute(new Runnable() {
                 @Override
                 public void run() {
@@ -791,37 +1120,45 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             showBannerAndToast("Plug in Intel RealSense D435i via USB-C before starting a scan", true);
             return;
         }
+        if (mNetworkExecutor.isShutdown()) {
+            return;
+        }
         final String backendUrl = readAndPersistBackendUrl();
         mActiveBackendUrl = backendUrl;
         mSessionBusy.set(true);
         setStatusText("Connecting to " + backendUrl + " ...", false);
         mBtnToggleMapping.setEnabled(false);
 
-        mNetworkExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                final IngestClient.StartResult res = mIngestClient.startSession(backendUrl, "android_d435i");
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        mSessionBusy.set(false);
-                        mBtnToggleMapping.setEnabled(true);
-                        if (res.ok) {
-                            mOriginYawDeg = mRawYawDeg;
-                            mActiveIngestId = res.ingestId;
-                            mLastCaptureTimeMs = 0L;
-                            mIsMapping = true;
-                            mTxtKeyframeCount.setText(getString(R.string.initial_counter));
-                            mBtnToggleMapping.setText(R.string.btn_finish_mapping);
-                            mBtnToggleMapping.setBackgroundResource(R.drawable.bg_btn_amber);
-                            showBannerAndToast("Mapping started · Slowly pan across the room!", false);
-                        } else {
-                            showBannerAndToast(res.error, true);
+        try {
+            mNetworkExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final IngestClient.StartResult res = mIngestClient.startSession(backendUrl, "android_d435i");
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            mSessionBusy.set(false);
+                            mBtnToggleMapping.setEnabled(true);
+                            if (res.ok) {
+                                mOriginYawDeg = mRawYawDeg;
+                                mActiveIngestId = res.ingestId;
+                                mLastCaptureTimeMs = 0L;
+                                mIsMapping = true;
+                                mTxtKeyframeCount.setText(getString(R.string.initial_counter));
+                                mBtnToggleMapping.setText(R.string.btn_finish_mapping);
+                                mBtnToggleMapping.setBackgroundResource(R.drawable.bg_btn_amber);
+                                showBannerAndToast("Mapping started · Slowly pan across the room!", false);
+                            } else {
+                                showBannerAndToast(res.error, true);
+                            }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            mSessionBusy.set(false);
+            mBtnToggleMapping.setEnabled(true);
+        }
     }
 
     private void finishMappingSession() {
@@ -834,39 +1171,50 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             resetMappingUi();
             return;
         }
+        if (mNetworkExecutor.isShutdown()) {
+            mActiveIngestId = null;
+            resetMappingUi();
+            return;
+        }
 
         mSessionBusy.set(true);
         mBtnToggleMapping.setEnabled(false);
         setStatusText("Building 3D room mesh, RANSAC floor & occupancy grid...", false);
 
         // Queued on the same single-thread executor so any in-flight sendFrame finishes first
-        mNetworkExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                final IngestClient.FinishResult res = mIngestClient.finishSession(backendUrl, ingestId);
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        mSessionBusy.set(false);
-                        mActiveIngestId = null;
-                        resetMappingUi();
-                        if (res.ok) {
-                            String summary = String.format(
-                                    Locale.US,
-                                    "3D Map Ready (%s): %d pts, %d objects from %d frames!",
-                                    res.scanId,
-                                    res.pointCount,
-                                    res.objectCount,
-                                    res.frameCount
-                            );
-                            showBannerAndToast(summary, false);
-                        } else {
-                            showBannerAndToast("Finish failed: " + res.error, true);
+        try {
+            mNetworkExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final IngestClient.FinishResult res = mIngestClient.finishSession(backendUrl, ingestId);
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            mSessionBusy.set(false);
+                            mActiveIngestId = null;
+                            resetMappingUi();
+                            if (res.ok) {
+                                String summary = String.format(
+                                        Locale.US,
+                                        "3D Map Ready (%s): %d pts, %d objects from %d frames!",
+                                        res.scanId,
+                                        res.pointCount,
+                                        res.objectCount,
+                                        res.frameCount
+                                );
+                                showBannerAndToast(summary, false);
+                            } else {
+                                showBannerAndToast("Finish failed: " + res.error, true);
+                            }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            mSessionBusy.set(false);
+            mActiveIngestId = null;
+            resetMappingUi();
+        }
     }
 
     private void resetMappingUi() {

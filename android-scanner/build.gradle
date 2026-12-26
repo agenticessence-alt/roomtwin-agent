@@ -5,6 +5,7 @@ plugins {
 android {
     namespace 'com.agenticessence.roomtwin.scanner'
     compileSdk defaultCompileSdkVersion
+    ndkVersion '28.0.13004108'
 
     defaultConfig {
         applicationId "com.agenticessence.roomtwin.scanner"
@@ -22,6 +23,7 @@ android {
 
     buildTypes {
         release {
+            signingConfig signingConfigs.debug
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }

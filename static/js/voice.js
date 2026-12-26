@@ -18,6 +18,8 @@
       this.speaking = false;
 
       this._recognition = null;
+      this._starting = false;
+      this._pendingStop = false;
       this._finalTranscript = '';
       this._speechTimer = null;
       this._rafId = null;
@@ -53,6 +55,17 @@
       rec.lang = navigator.language || 'en-US';
 
       rec.onstart = () => {
+        this._starting = false;
+        if (this._pendingStop) {
+          this._pendingStop = false;
+          this.listening = false;
+          try {
+            this._recognition.stop();
+          } catch (_e) {
+            try { this._recognition.abort(); } catch (_e2) {}
+          }
+          return;
+        }
         this.listening = true;
         this._finalTranscript = '';
         this.onListeningChange(true);
@@ -80,6 +93,7 @@
       };
 
       rec.onerror = (event) => {
+        this._starting = false;
         const code = event && event.error ? event.error : 'unknown';
         if (code !== 'no-speech' && code !== 'aborted') {
           this.onError('Speech recognition error: ' + code);
@@ -88,6 +102,8 @@
 
       rec.onend = () => {
         const wasListening = this.listening;
+        this._starting = false;
+        this._pendingStop = false;
         this.listening = false;
         this.onListeningChange(false);
         if (wasListening && this._finalTranscript) {
@@ -139,30 +155,47 @@
         this.onError('Web Speech Recognition is not supported in this browser.');
         return false;
       }
-      if (this.listening) return true;
+      if (this.listening || this._starting) {
+        this._pendingStop = false;
+        return true;
+      }
       this.stopSpeaking();
       try {
         this._finalTranscript = '';
+        this._starting = true;
+        this._pendingStop = false;
         this._recognition.start();
         return true;
       } catch (err) {
+        this._starting = false;
+        this._pendingStop = false;
         this.onError('Unable to start microphone: ' + (err.message || err));
         return false;
       }
     }
 
     stopListening() {
-      if (!this._recognition || !this.listening) return;
+      if (!this._recognition) return;
+      if (this._starting && !this.listening) {
+        this._pendingStop = true;
+        try {
+          this._recognition.abort();
+        } catch (_e) {}
+        return;
+      }
+      if (!this.listening) return;
+      this._pendingStop = false;
       try {
         this._recognition.stop();
       } catch (_e) {
+        this._starting = false;
         this.listening = false;
         this.onListeningChange(false);
       }
     }
 
     toggleListening() {
-      if (this.listening) {
+      if (this.listening || this._starting) {
         this.stopListening();
       } else {
         this.startListening();

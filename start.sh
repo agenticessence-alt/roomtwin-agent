@@ -51,5 +51,37 @@ if [[ "$INSTALL_SCANNER" -eq 1 ]]; then
   install_reqs "$SCRIPT_DIR/requirements-scanner.txt"
 fi
 
+if ! "$PYTHON_BIN" - "$HOST" "$PORT" <<'PY'
+import socket
+import sys
+
+host = sys.argv[1]
+try:
+    port = int(sys.argv[2])
+except ValueError:
+    print(f"[RoomTwin] ERROR: Invalid port '{sys.argv[2]}'.", file=sys.stderr)
+    sys.exit(2)
+
+infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+family, socktype, proto, _, sockaddr = infos[0]
+with socket.socket(family, socktype, proto) as s:
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind(sockaddr)
+    except OSError:
+        sys.exit(1)
+PY
+then
+  if [[ "$PORT" =~ ^[0-9]+$ ]]; then
+    NEXT_PORT=$((PORT + 1))
+  else
+    NEXT_PORT=8091
+  fi
+  echo "[RoomTwin] ERROR: Port ${PORT} on ${HOST} is already in use." >&2
+  echo "[RoomTwin] Stop the existing process or run on another port:" >&2
+  echo "  ROOMTWIN_PORT=${NEXT_PORT} ./start.sh" >&2
+  exit 1
+fi
+
 echo "[RoomTwin] Starting RoomTwin Agent on http://${HOST}:${PORT}"
 exec "$PYTHON_BIN" -m uvicorn backend.server:app --host "$HOST" --port "$PORT"
