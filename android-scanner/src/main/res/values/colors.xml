@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_void">#050A14</color>
+    <color name="bg_void">#04070E</color>
     <color name="hud_panel_bg">#CC091322</color>
     <color name="hud_panel_stroke">#6600E5FF</color>
     <color name="hud_cyan">#00E5FF</color>
@@ -12,4 +12,15 @@
     <color name="text_primary">#E8F7FF</color>
     <color name="text_secondary">#8FB4C8</color>
     <color name="input_bg">#E60D1B2E</color>
+
+    <!-- Bare-bones Live View translucent pills -->
+    <color name="pill_bg">#9908101C</color>
+    <color name="pill_stroke">#4DFFFFFF</color>
+    <color name="pill_active_cyan_bg">#B8003B4A</color>
+    <color name="pill_active_cyan_stroke">#CC00E5FF</color>
+    <color name="pill_active_amber_bg">#B84A2F00</color>
+    <color name="pill_active_amber_stroke">#CCFFB300</color>
+    <color name="pill_active_green_bg">#B8073629</color>
+    <color name="pill_active_green_stroke">#CC00E676</color>
+    <color name="mode_btn_bg">#CC0A192E</color>
 </resources>

@@ -9,9 +9,22 @@
     android:focusableInTouchMode="true"
     android:keepScreenOn="true">
 
-    <!-- Full-screen Intel RealSense RGB + Colorized Depth OpenGL Viewport -->
-    <com.intel.realsense.librealsense.GLRsSurfaceView
-        android:id="@+id/glSurfaceView"
+    <!-- Full-screen edge-to-edge D435i Live Camera Viewport (all 9 modes via FrameRenderer) -->
+    <ImageView
+        android:id="@+id/liveFeedView"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="@color/bg_void"
+        android:contentDescription="@string/cd_live_feed"
+        android:scaleType="fitCenter"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <!-- Transparent real-time ML + 3D Depth + Rangefinder overlay stacked 1:1 over liveFeedView -->
+    <com.agenticessence.roomtwin.scanner.LiveOverlayView
+        android:id="@+id/liveOverlayView"
         android:layout_width="0dp"
         android:layout_height="0dp"
         app:layout_constraintBottom_toBottomOf="parent"
@@ -19,23 +32,96 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- Top Sci-Fi Telemetry & Backend URL HUD Bar -->
+    <!-- Minimal Bare-Bones Top Floating Pill Bar -->
     <LinearLayout
-        android:id="@+id/topHudBar"
+        android:id="@+id/topFloatingBar"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_marginStart="12dp"
         android:layout_marginTop="10dp"
         android:layout_marginEnd="12dp"
-        android:background="@drawable/bg_hud_panel"
-        android:orientation="vertical"
-        android:paddingStart="12dp"
-        android:paddingTop="8dp"
-        android:paddingEnd="12dp"
-        android:paddingBottom="8dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent">
+
+        <!-- Top-left subtle status pill: ● D435i · RGB · 30fps -->
+        <TextView
+            android:id="@+id/badgeCameraStatus"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_pill_translucent"
+            android:ellipsize="end"
+            android:fontFamily="monospace"
+            android:maxLines="1"
+            android:paddingStart="12dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="12dp"
+            android:paddingBottom="6dp"
+            android:text="@string/badge_disconnected"
+            android:textColor="@color/hud_amber"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <!-- Top-right IR Laser Emitter toggle pill (visible in IR & Depth modes) -->
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnToggleEmitter"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_pill_active_amber"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:text="@string/btn_ir_laser_on"
+            android:textAllCaps="true"
+            android:textColor="@color/hud_amber"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <!-- Top-right 1-tap SCAN drawer toggle pill -->
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/btnToggleScanDrawer"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:background="@drawable/bg_pill_translucent"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:paddingStart="14dp"
+            android:paddingEnd="14dp"
+            android:text="@string/btn_scan_pill"
+            android:textAllCaps="true"
+            android:textColor="@color/text_primary"
+            android:textSize="11sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <!-- Collapsible RoomTwin 3D Room Scanner Panel (GONE by default for bare-bones live view) -->
+    <LinearLayout
+        android:id="@+id/scanDrawerContainer"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="8dp"
+        android:layout_marginEnd="12dp"
+        android:background="@drawable/bg_hud_panel"
+        android:orientation="vertical"
+        android:paddingStart="12dp"
+        android:paddingTop="10dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="10dp"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/topFloatingBar">
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -43,25 +129,10 @@
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <TextView
-                android:id="@+id/badgeCameraStatus"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_badge_disconnected"
-                android:paddingStart="12dp"
-                android:paddingTop="5dp"
-                android:paddingEnd="12dp"
-                android:paddingBottom="5dp"
-                android:text="@string/badge_disconnected"
-                android:textColor="@color/hud_amber"
-                android:textSize="12sp"
-                android:textStyle="bold" />
-
             <EditText
                 android:id="@+id/editBackendUrl"
                 android:layout_width="0dp"
-                android:layout_height="38dp"
-                android:layout_marginStart="10dp"
+                android:layout_height="36dp"
                 android:layout_marginEnd="10dp"
                 android:layout_weight="1"
                 android:background="@drawable/bg_input_field"
@@ -91,7 +162,7 @@
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
+            android:layout_marginTop="6dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -116,6 +187,52 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="11sp" />
         </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/btnToggleMapping"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_marginEnd="8dp"
+                android:layout_weight="1.3"
+                android:background="@drawable/bg_btn_cyan"
+                android:text="@string/btn_start_mapping"
+                android:textAllCaps="true"
+                android:textColor="@color/text_primary"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/btnSnapFrame"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_marginEnd="8dp"
+                android:layout_weight="0.7"
+                android:background="@drawable/bg_btn_ghost"
+                android:text="@string/btn_snap_frame"
+                android:textAllCaps="true"
+                android:textColor="@color/hud_cyan"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <androidx.appcompat.widget.AppCompatButton
+                android:id="@+id/btnOpenWebUi"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_weight="1.0"
+                android:background="@drawable/bg_btn_ghost"
+                android:text="@string/btn_open_3d"
+                android:textAllCaps="true"
+                android:textColor="@color/hud_amber"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
     </LinearLayout>
 
     <!-- Center Disconnected Camera Prompt -->
@@ -135,7 +252,7 @@
         app:layout_constraintBottom_toTopOf="@id/bottomControlBar"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/topHudBar">
+        app:layout_constraintTop_toBottomOf="@id/topFloatingBar">
 
         <TextView
             android:id="@+id/txtDisconnectedTitle"
@@ -144,7 +261,7 @@
             android:gravity="center"
             android:text="@string/disconnected_prompt"
             android:textColor="@color/hud_amber"
-            android:textSize="17sp"
+            android:textSize="16sp"
             android:textStyle="bold" />
 
         <TextView
@@ -158,58 +275,49 @@
             android:textSize="12sp" />
     </LinearLayout>
 
-    <!-- Bottom Touch-Friendly Control Bar -->
+    <!-- Bottom Floating Bare-Bones 2-Button Control Bar -->
     <LinearLayout
         android:id="@+id/bottomControlBar"
-        android:layout_width="0dp"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginStart="12dp"
-        android:layout_marginEnd="12dp"
-        android:layout_marginBottom="10dp"
-        android:background="@drawable/bg_hud_panel"
+        android:layout_marginStart="16dp"
+        android:layout_marginEnd="16dp"
+        android:layout_marginBottom="14dp"
         android:gravity="center"
         android:orientation="horizontal"
-        android:padding="8dp"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
 
+        <!-- Single-button feed mode switcher (tap: cycle all 9 modes, long-press: jump to RGB) -->
         <androidx.appcompat.widget.AppCompatButton
-            android:id="@+id/btnToggleMapping"
-            android:layout_width="0dp"
+            android:id="@+id/btnCycleMode"
+            android:layout_width="wrap_content"
             android:layout_height="48dp"
-            android:layout_marginEnd="8dp"
-            android:layout_weight="1.35"
-            android:background="@drawable/bg_btn_cyan"
-            android:text="@string/btn_start_mapping"
+            android:background="@drawable/bg_mode_switch_btn"
+            android:minWidth="176dp"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:text="@string/btn_mode_default"
             android:textAllCaps="false"
             android:textColor="@color/text_primary"
             android:textSize="14sp"
             android:textStyle="bold" />
 
+        <!-- 1-tap real-time ML + 3D Depth object detection toggle -->
         <androidx.appcompat.widget.AppCompatButton
-            android:id="@+id/btnSnapFrame"
-            android:layout_width="0dp"
+            android:id="@+id/btnToggleDetect"
+            android:layout_width="wrap_content"
             android:layout_height="48dp"
-            android:layout_marginEnd="8dp"
-            android:layout_weight="0.85"
-            android:background="@drawable/bg_btn_ghost"
-            android:text="@string/btn_snap_frame"
+            android:layout_marginStart="10dp"
+            android:background="@drawable/bg_pill_translucent"
+            android:minWidth="128dp"
+            android:paddingStart="16dp"
+            android:paddingEnd="16dp"
+            android:text="@string/btn_detect_off"
             android:textAllCaps="false"
-            android:textColor="@color/hud_cyan"
-            android:textSize="14sp"
-            android:textStyle="bold" />
-
-        <androidx.appcompat.widget.AppCompatButton
-            android:id="@+id/btnOpenWebUi"
-            android:layout_width="0dp"
-            android:layout_height="48dp"
-            android:layout_weight="1.0"
-            android:background="@drawable/bg_btn_ghost"
-            android:text="@string/btn_open_3d"
-            android:textAllCaps="false"
-            android:textColor="@color/hud_amber"
-            android:textSize="14sp"
+            android:textColor="@color/text_secondary"
+            android:textSize="13sp"
             android:textStyle="bold" />
     </LinearLayout>
 
