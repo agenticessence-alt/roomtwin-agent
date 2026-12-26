@@ -1,0 +1,7 @@
+# Optional hardware & 3D computer-vision dependencies for Intel RealSense D435i scanning
+# Install on Windows 11 / Linux when scanning real rooms with a USB 3.0 RealSense D435i:
+#   pip install -r requirements-scanner.txt
+pyrealsense2>=2.55.1
+open3d>=0.18.0
+ultralytics>=8.3.0
+opencv-python-headless>=4.10.0

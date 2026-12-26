@@ -1,0 +1,23 @@
+# Secrets & local runtime config
+.env
+config.json
+
+# Runtime state, SQLite sessions & scanned 3D rooms
+data/
+scans/
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Downloaded YOLO weights
+*.pt
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp

@@ -1,0 +1,1304 @@
+/* RoomTwin Agent — Main HUD Controller, WebSocket/SSE Stream & API Client */
+(function (global) {
+  'use strict';
+
+  const SESSION_KEY = 'roomtwin_session_id';
+  const VOICE_PREF_KEY = 'roomtwin_tts_voice';
+  const VOICE_ENABLED_KEY = 'roomtwin_tts_enabled';
+
+  function createSessionId() {
+    if (global.crypto && typeof global.crypto.randomUUID === 'function') {
+      return 'rt-' + global.crypto.randomUUID().slice(0, 12);
+    }
+    return 'rt-' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+  }
+
+  function escapeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function nowStamp() {
+    const d = new Date();
+    return d.toTimeString().slice(0, 8);
+  }
+
+  function isSafeHttpUrl(url) {
+    return typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+  }
+
+  class RoomTwinApp {
+    constructor() {
+      this.sessionId = localStorage.getItem(SESSION_KEY) || createSessionId();
+      localStorage.setItem(SESSION_KEY, this.sessionId);
+
+      this.config = null;
+      this.scannerStatus = null;
+      this.currentScene = null;
+      this.scans = [];
+      this.busy = false;
+      this.spaceHoldActive = false;
+      this.laptopState = {
+        open: false,
+        expanded: false,
+        query: '',
+        url: '',
+        title: '',
+        summary: '',
+        results: [],
+        embeddable_hint: true
+      };
+
+      // Realtime transport state
+      this._ws = null;
+      this._wsReconnectTimer = null;
+      this._wsRetryMs = 1000;
+      this._sse = null;
+      this._lastSpeakTimestamp = 0;
+
+      this._cacheDom();
+      this._initSubsystems();
+      this._bindUI();
+      this._boot();
+    }
+
+    _cacheDom() {
+      const $ = (id) => document.getElementById(id);
+      this.el = {
+        canvas: $('scene-canvas'),
+        statePill: $('agent-state-pill'),
+        stateText: $('agent-state-text'),
+        d435iPill: $('d435i-status-pill'),
+        d435iText: $('d435i-status-text'),
+        llmPill: $('llm-status-pill'),
+        llmText: $('llm-status-text'),
+        demoBadge: $('demo-mode-badge'),
+        wsPill: $('ws-status-pill'),
+        wsText: $('ws-status-text'),
+
+        btnScanRoom: $('btn-scan-room'),
+        btnSampleRoom: $('btn-sample-room'),
+        savedScansSelect: $('saved-scans-select'),
+        btnPlaceLaptop: $('btn-place-laptop'),
+        btnToggleGrid: $('btn-toggle-grid'),
+        btnOpenSettings: $('btn-open-settings'),
+
+        bannerNoCamera: $('banner-no-camera'),
+        bannerNoCameraMsg: $('banner-no-camera-msg'),
+        btnBannerSample: $('btn-banner-sample'),
+        bannerLlmError: $('banner-llm-error'),
+        bannerLlmErrorMsg: $('banner-llm-error-msg'),
+        btnBannerSettings: $('btn-banner-settings'),
+        btnBannerDemo: $('btn-banner-demo'),
+        bannerPlaceLaptop: $('banner-place-laptop'),
+        btnCancelPlaceLaptop: $('btn-cancel-place-laptop'),
+
+        cameraBar: $('camera-preset-bar'),
+        sidePanel: $('side-panel'),
+        btnToggleFeed: $('btn-toggle-feed'),
+        btnReopenFeed: $('btn-reopen-feed'),
+        sceneMetaBadge: $('scene-meta-badge'),
+        teleAvatarPose: $('tele-avatar-pose'),
+        teleLastPath: $('tele-last-path'),
+        teleObjectCount: $('tele-object-count'),
+        roomObjectsChips: $('room-objects-chips'),
+        actionFeed: $('action-feed'),
+        btnClearFeed: $('btn-clear-feed'),
+
+        laptopDockPill: $('laptop-dock-pill'),
+        laptopDockLabel: $('laptop-dock-label'),
+        laptopOverlay: $('laptop-overlay'),
+        laptopWindowTitle: $('laptop-window-title'),
+        btnLaptopZoom3d: $('btn-laptop-zoom-3d'),
+        laptopExternalLink: $('laptop-external-link'),
+        btnCollapseLaptop: $('btn-collapse-laptop'),
+        btnCloseLaptop: $('btn-close-laptop'),
+        laptopBrowseForm: $('laptop-browse-form'),
+        laptopUrlInput: $('laptop-url-input'),
+        laptopResultsCount: $('laptop-results-count'),
+        laptopResultsList: $('laptop-results-list'),
+        iframeBlockedNotice: $('iframe-blocked-notice'),
+        iframeFallbackLink: $('iframe-fallback-link'),
+        btnSwitchSummary: $('btn-switch-summary'),
+        laptopIframe: $('laptop-iframe'),
+        laptopIframePlaceholder: $('laptop-iframe-placeholder'),
+        laptopSummaryMeta: $('laptop-summary-meta'),
+        laptopSummaryText: $('laptop-summary-text'),
+
+        subtitleBar: $('subtitle-bar'),
+        subtitleVoiceBars: $('subtitle-voice-bars'),
+        subtitleRole: $('subtitle-role'),
+        subtitleText: $('subtitle-text'),
+        btnStopTts: $('btn-stop-tts'),
+
+        promptForm: $('prompt-form'),
+        btnPtt: $('btn-ptt'),
+        pttLabel: $('ptt-label'),
+        promptInput: $('prompt-input'),
+        btnSend: $('btn-send'),
+
+        toastContainer: $('toast-container'),
+
+        settingsBackdrop: $('settings-backdrop'),
+        settingsDrawer: $('settings-drawer'),
+        btnCloseSettings: $('btn-close-settings'),
+        settingsForm: $('settings-form'),
+        cfgMode: $('cfg-mode'),
+        cfgBaseUrl: $('cfg-base-url'),
+        cfgApiKey: $('cfg-api-key'),
+        cfgApiKeyStatus: $('cfg-api-key-status'),
+        btnClearKey: $('btn-clear-key'),
+        cfgModelName: $('cfg-model-name'),
+        cfgMaxSteps: $('cfg-max-steps'),
+        cfgSystemPrompt: $('cfg-system-prompt'),
+        cfgAutoZoom: $('cfg-auto-zoom'),
+        cfgDemoMode: $('cfg-demo-mode'),
+        cfgTtsVoice: $('cfg-tts-voice'),
+        cfgTtsEnabled: $('cfg-tts-enabled'),
+        cfgTestResult: $('cfg-test-result'),
+        btnTestConfig: $('btn-test-config'),
+        btnSaveConfig: $('btn-save-config')
+      };
+    }
+
+    _initSubsystems() {
+      // 3D Scene
+      this.scene = new global.RoomTwinScene(this.el.canvas, {
+        onCameraModeChange: (mode) => this._highlightCameraPreset(mode),
+        onPlaceLaptop: (pose) => this._persistLaptopPlacement(pose),
+        onAvatarPoseChange: (pose) => {
+          if (pose && Array.isArray(pose.position)) {
+            this.el.teleAvatarPose.textContent =
+              pose.position[0].toFixed(2) + ', ' + pose.position[2].toFixed(2) + 'm';
+          }
+        },
+        onObjectClick: (obj) => {
+          if (obj && (obj.name || obj.label)) {
+            const name = obj.name || obj.label;
+            this.scene.highlightObject(obj.id || name, obj);
+            this.toast('Selected ' + name + ' — click its chip or ask agent to inspect it.');
+          }
+        }
+      });
+
+      // Voice PTT + TTS + Lip-Sync
+      this.voice = new global.RoomTwinVoice({
+        onTranscript: (text, isFinal) => {
+          this.el.promptInput.value = text;
+          this._showSubtitle('YOU (VOICE)', text, true);
+          if (isFinal && text.trim()) {
+            this.sendChat(text.trim());
+          }
+        },
+        onListeningChange: (listening) => {
+          this.el.btnPtt.classList.toggle('listening', listening);
+          this.el.pttLabel.textContent = listening ? 'LISTENING' : 'PTT';
+          if (listening) {
+            this._showSubtitle('MIC LIVE', 'Listening... speak your command', true);
+          }
+        },
+        onSpeakingChange: (speaking) => {
+          this.el.subtitleVoiceBars.classList.toggle('active', speaking);
+          this.el.btnStopTts.classList.toggle('hidden', !speaking);
+        },
+        onAmplitude: (amp) => {
+          this.scene.setMouthAmplitude(amp);
+        },
+        onVoicesChanged: (voices) => this._populateVoicePicker(voices),
+        onError: (msg) => this.toast(msg, 'amber')
+      });
+
+      const savedEnabled = localStorage.getItem(VOICE_ENABLED_KEY);
+      if (savedEnabled !== null) {
+        const enabled = savedEnabled === 'true';
+        this.voice.setEnabled(enabled);
+        this.el.cfgTtsEnabled.checked = enabled;
+      }
+      const savedVoice = localStorage.getItem(VOICE_PREF_KEY);
+      if (savedVoice) {
+        this.voice.setVoiceURI(savedVoice);
+      }
+    }
+
+    _bindUI() {
+      // Top bar buttons
+      this.el.btnScanRoom.addEventListener('click', () => this._triggerRealSenseScan());
+      this.el.btnSampleRoom.addEventListener('click', () => this._triggerSampleRoom());
+      this.el.btnBannerSample.addEventListener('click', () => this._triggerSampleRoom());
+      this.el.btnBannerSettings.addEventListener('click', () => this._openSettings());
+      this.el.btnBannerDemo.addEventListener('click', () => this._enableDemoModeQuick());
+      this.el.d435iPill.addEventListener('click', () => this._fetchScannerStatus(true));
+      this.el.llmPill.addEventListener('click', () => this._openSettings());
+
+      this.el.savedScansSelect.addEventListener('change', (e) => {
+        const id = e.target.value;
+        if (id) this._activateScan(id);
+      });
+
+      this.el.btnPlaceLaptop.addEventListener('click', () => this._togglePlaceLaptop());
+      this.el.btnCancelPlaceLaptop.addEventListener('click', () => this._setPlaceLaptop(false));
+
+      this.el.btnToggleGrid.addEventListener('click', () => {
+        const next = !this.scene.gridVisible;
+        this.scene.setGridOverlayVisible(next);
+        this.el.btnToggleGrid.classList.toggle('active', next);
+      });
+
+      // Dismiss alert banners
+      document.querySelectorAll('.banner-dismiss').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const targetId = btn.getAttribute('data-dismiss');
+          const el = targetId && document.getElementById(targetId);
+          if (el) el.classList.add('hidden');
+        });
+      });
+
+      // Camera Preset Bar
+      this.el.cameraBar.querySelectorAll('.preset-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const mode = btn.getAttribute('data-camera');
+          this.scene.setCameraMode(mode);
+        });
+      });
+
+      // Collapsible Action Feed
+      this.el.btnToggleFeed.addEventListener('click', () => {
+        this.el.sidePanel.classList.add('collapsed');
+        this.el.btnReopenFeed.classList.remove('hidden');
+      });
+      this.el.btnReopenFeed.addEventListener('click', () => {
+        this.el.sidePanel.classList.remove('collapsed');
+        this.el.btnReopenFeed.classList.add('hidden');
+      });
+      this.el.btnClearFeed.addEventListener('click', () => {
+        this.el.actionFeed.innerHTML = '';
+      });
+
+      // Laptop Browser Overlay
+      this.el.laptopDockPill.addEventListener('click', () => this._setLaptopOverlayExpanded(true));
+      this.el.btnCollapseLaptop.addEventListener('click', () => this._setLaptopOverlayExpanded(false));
+      this.el.btnCloseLaptop.addEventListener('click', () => {
+        this.el.laptopOverlay.classList.add('hidden');
+        this.el.laptopDockPill.classList.remove('hidden');
+        this.laptopState.expanded = false;
+      });
+      this.el.btnLaptopZoom3d.addEventListener('click', () => {
+        this.scene.openLaptop(true);
+        this.scene.setCameraMode('laptop');
+      });
+      this.el.btnSwitchSummary.addEventListener('click', () => this._switchLaptopTab('summary'));
+
+      document.querySelectorAll('.laptop-tab').forEach((tab) => {
+        tab.addEventListener('click', () => {
+          this._switchLaptopTab(tab.getAttribute('data-laptop-tab'));
+        });
+      });
+
+      this.el.laptopBrowseForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const q = this.el.laptopUrlInput.value.trim();
+        if (!q) return;
+        this.sendChat('Open the laptop and browse ' + q);
+      });
+
+      // Prompt & PTT
+      this.el.promptForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const text = this.el.promptInput.value.trim();
+        if (!text) return;
+        this.el.promptInput.value = '';
+        this.sendChat(text);
+      });
+
+      this.el.btnPtt.addEventListener('click', () => this.voice.toggleListening());
+      this.el.btnStopTts.addEventListener('click', () => this.voice.stopSpeaking());
+
+      // Keyboard shortcuts: Escape cancels placement/drawer, Hold Spacebar for PTT when not typing
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          if (this.scene.placementMode) this._setPlaceLaptop(false);
+          if (this.el.settingsDrawer.classList.contains('open')) this._closeSettings();
+          return;
+        }
+        const tag = (e.target && e.target.tagName || '').toLowerCase();
+        const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable);
+        if (e.code === 'Space' && !isTyping && !e.repeat && !this.spaceHoldActive) {
+          e.preventDefault();
+          this.spaceHoldActive = true;
+          this.voice.startListening();
+        }
+      });
+
+      window.addEventListener('keyup', (e) => {
+        if (e.code === 'Space' && this.spaceHoldActive) {
+          e.preventDefault();
+          this.spaceHoldActive = false;
+          this.voice.stopListening();
+        }
+      });
+
+      // Settings Drawer
+      this.el.btnOpenSettings.addEventListener('click', () => this._openSettings());
+      this.el.btnCloseSettings.addEventListener('click', () => this._closeSettings());
+      this.el.settingsBackdrop.addEventListener('click', () => this._closeSettings());
+      this.el.btnTestConfig.addEventListener('click', () => this._testConfigConnection());
+      this.el.btnClearKey.addEventListener('click', () => this._clearApiKey());
+      this.el.settingsForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        this._saveConfig();
+      });
+
+      this.el.cfgTtsVoice.addEventListener('change', () => {
+        const uri = this.el.cfgTtsVoice.value;
+        this.voice.setVoiceURI(uri);
+        localStorage.setItem(VOICE_PREF_KEY, uri);
+      });
+      this.el.cfgTtsEnabled.addEventListener('change', () => {
+        const en = this.el.cfgTtsEnabled.checked;
+        this.voice.setEnabled(en);
+        localStorage.setItem(VOICE_ENABLED_KEY, String(en));
+      });
+    }
+
+    async _boot() {
+      this._connectWebSocket();
+
+      await Promise.all([
+        this._fetchHealth(),
+        this._fetchScannerStatus(false),
+        this._fetchConfig(),
+        this._fetchScans(),
+        this._fetchCurrentScene()
+      ]);
+
+      // Probe LLM status unobtrusively if not in demo mode so status pill is accurate
+      if (this.config && !this.config.demo_mode) {
+        this._probeLlmStatus();
+      }
+    }
+
+    // ---- HTTP Helpers ----
+
+    async _api(path, options) {
+      const opts = Object.assign({ headers: { 'Content-Type': 'application/json' } }, options || {});
+      const resp = await fetch(path, opts);
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch (_e) {
+        data = { ok: false, error: 'HTTP ' + resp.status };
+      }
+      return { status: resp.status, ok: resp.ok, data: data };
+    }
+
+    async _fetchHealth() {
+      try {
+        await this._api('/api/health', { method: 'GET' });
+      } catch (_e) {
+        this.toast('Backend server unreachable.', 'danger');
+      }
+    }
+
+    async _fetchScannerStatus(showToast) {
+      try {
+        const res = await this._api('/api/scanner/status', { method: 'GET' });
+        const st = res.data || {};
+        this.scannerStatus = st;
+        const connected = Boolean(st.d435i_connected);
+
+        this.el.d435iPill.classList.remove('status-ok', 'status-warn', 'status-err', 'status-unknown');
+        if (connected) {
+          this.el.d435iPill.classList.add('status-ok');
+          this.el.d435iText.textContent = st.device_name || 'Connected';
+          this.el.bannerNoCamera.classList.add('hidden');
+        } else {
+          this.el.d435iPill.classList.add('status-warn');
+          this.el.d435iText.textContent = 'Not Detected';
+          const detail = st.detail || 'Intel RealSense D435i not detected on USB 3.0.';
+          this.el.bannerNoCameraMsg.textContent =
+            detail + ' Load the deterministic 3D Sample Studio Room to explore immediately.';
+          this.el.bannerNoCamera.classList.remove('hidden');
+        }
+        if (showToast) {
+          this.toast(connected ? 'Intel RealSense D435i detected.' : (st.detail || 'D435i not detected.'), connected ? 'ok' : 'amber');
+        }
+      } catch (_e) {
+        this.el.d435iPill.classList.add('status-err');
+        this.el.d435iText.textContent = 'Error';
+      }
+    }
+
+    async _fetchConfig() {
+      try {
+        const res = await this._api('/api/config', { method: 'GET' });
+        if (res.data) {
+          this._applyConfigToUI(res.data);
+        }
+      } catch (_e) {}
+    }
+
+    _applyConfigToUI(cfg) {
+      this.config = cfg;
+      this.el.cfgMode.value = cfg.mode || 'openai_compatible';
+      this.el.cfgBaseUrl.value = cfg.base_url || '';
+      // NEVER prefill raw API key
+      this.el.cfgApiKey.value = '';
+      if (cfg.api_key_set) {
+        this.el.cfgApiKeyStatus.textContent = 'Set (' + (cfg.api_key_masked || '••••') + ')';
+        this.el.cfgApiKeyStatus.classList.add('is-set');
+      } else {
+        this.el.cfgApiKeyStatus.textContent = 'Not set';
+        this.el.cfgApiKeyStatus.classList.remove('is-set');
+      }
+      this.el.cfgModelName.value = cfg.model_name || '';
+      this.el.cfgMaxSteps.value = cfg.max_steps || 6;
+      this.el.cfgSystemPrompt.value = cfg.system_prompt || '';
+      this.el.cfgAutoZoom.checked = cfg.auto_zoom_laptop !== false;
+      this.el.cfgDemoMode.checked = Boolean(cfg.demo_mode);
+
+      this.el.demoBadge.classList.toggle('hidden', !cfg.demo_mode);
+      if (cfg.demo_mode) {
+        this._setLlmPill('warn', 'DEMO');
+        this.el.bannerLlmError.classList.add('hidden');
+      } else {
+        this._setLlmPill('unknown', cfg.model_name || cfg.mode || 'Configured');
+      }
+    }
+
+    async _probeLlmStatus() {
+      try {
+        const res = await this._api('/api/config/test', { method: 'POST', body: '{}' });
+        const d = res.data || {};
+        if (d.ok) {
+          this._setLlmPill('ok', (this.config && this.config.model_name) || 'Online');
+          this.el.bannerLlmError.classList.add('hidden');
+        } else {
+          this._setLlmPill('err', 'Unreachable');
+          this._showLlmErrorBanner(d.message || d.detail || d.error || 'Configured LLM endpoint is unreachable.');
+        }
+      } catch (_e) {
+        this._setLlmPill('err', 'Unreachable');
+      }
+    }
+
+    _setLlmPill(state, text) {
+      this.el.llmPill.classList.remove('status-ok', 'status-warn', 'status-err', 'status-unknown');
+      this.el.llmPill.classList.add('status-' + state);
+      this.el.llmText.textContent = text;
+    }
+
+    _showLlmErrorBanner(msg) {
+      this.el.bannerLlmErrorMsg.textContent =
+        msg + ' Open Settings to fix your endpoint/API key, or enable Demo Mode for offline room tools.';
+      this.el.bannerLlmError.classList.remove('hidden');
+    }
+
+    async _fetchScans() {
+      try {
+        const res = await this._api('/api/scans', { method: 'GET' });
+        const list = Array.isArray(res.data) ? res.data : (res.data && Array.isArray(res.data.scans) ? res.data.scans : []);
+        const activeId = (res.data && res.data.active_scan_id) || (this.currentScene && this.currentScene.scan_id) || '';
+        this.scans = list;
+        this._renderScansDropdown(list, activeId);
+      } catch (_e) {}
+    }
+
+    _renderScansDropdown(list, activeId) {
+      const sel = this.el.savedScansSelect;
+      sel.innerHTML = '';
+      if (!list || list.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'Saved Scans (none)';
+        sel.appendChild(opt);
+        return;
+      }
+      list.forEach((s) => {
+        const id = typeof s === 'string' ? s : (s.scan_id || s.id || s.name);
+        const label = typeof s === 'string' ? s : (s.name || s.scan_id || s.id);
+        const opt = document.createElement('option');
+        opt.value = id;
+        opt.textContent = label + (s.source ? ' [' + s.source + ']' : '');
+        if ((activeId && id === activeId) || (s && s.active)) opt.selected = true;
+        sel.appendChild(opt);
+      });
+    }
+
+    async _fetchCurrentScene() {
+      try {
+        const res = await this._api('/api/scene/current', { method: 'GET' });
+        const payload = res.data;
+        if (!payload || payload.ok === false || (!payload.scene && !payload.points && !payload.objects && !payload.scan_id)) {
+          this.el.sceneMetaBadge.textContent = 'No Scan';
+          return;
+        }
+        const sceneObj = payload.scene || payload;
+        this._applyLoadedScene(sceneObj);
+      } catch (_e) {}
+    }
+
+    _applyLoadedScene(sceneObj) {
+      this.currentScene = sceneObj;
+      this.scene.loadScene(sceneObj);
+
+      const scanName = sceneObj.scan_id || sceneObj.name || 'Active Scan';
+      this.el.sceneMetaBadge.textContent = scanName;
+
+      // Sync dropdown selection
+      if (sceneObj.scan_id) {
+        this.el.savedScansSelect.value = sceneObj.scan_id;
+      }
+
+      const objectsList =
+        (sceneObj.objects && Array.isArray(sceneObj.objects.objects) && sceneObj.objects.objects) ||
+        (Array.isArray(sceneObj.objects) ? sceneObj.objects : []) ||
+        (sceneObj.scene_objects && Array.isArray(sceneObj.scene_objects.objects) ? sceneObj.scene_objects.objects : []);
+
+      this.el.teleObjectCount.textContent = String(objectsList.length);
+      this._renderRoomObjectChips(objectsList);
+
+      // Show laptop dock pill once a scene with a virtual laptop exists
+      this.el.laptopDockPill.classList.remove('hidden');
+    }
+
+    _renderRoomObjectChips(objects) {
+      const wrap = this.el.roomObjectsChips;
+      wrap.innerHTML = '';
+
+      if (!objects || objects.length === 0) {
+        wrap.innerHTML = '<div class="empty-hint">No semantic objects detected in this scan.</div>';
+        return;
+      }
+
+      // Quick Virtual Laptop browse chip
+      const lapChip = document.createElement('button');
+      lapChip.type = 'button';
+      lapChip.className = 'obj-chip obj-chip-laptop';
+      lapChip.innerHTML = '<span>Virtual Laptop</span><span class="obj-chip-dist">Browse</span>';
+      lapChip.addEventListener('click', () => {
+        this.sendChat('Walk to the laptop, open it, and search Intel RealSense D435i spatial AI');
+      });
+      wrap.appendChild(lapChip);
+
+      objects.forEach((obj) => {
+        const name = obj.name || obj.label || obj.id || 'object';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'obj-chip';
+        btn.dataset.objectId = String(obj.id || name).toLowerCase();
+
+        const distText = typeof obj.distance_m === 'number' ? obj.distance_m.toFixed(1) + 'm' : '';
+        btn.innerHTML =
+          '<span>' + escapeHtml(name) + '</span>' +
+          (distText ? '<span class="obj-chip-dist">' + escapeHtml(distText) + '</span>' : '');
+
+        btn.addEventListener('click', () => {
+          this.sendChat('Walk to ' + name + ' and inspect it');
+        });
+        wrap.appendChild(btn);
+      });
+    }
+
+    // ---- Scanner & Laptop Actions ----
+
+    async _triggerRealSenseScan() {
+      this.el.btnScanRoom.disabled = true;
+      this.toast('Starting Intel RealSense D435i capture...', 'ok');
+      this._appendFeed('SCANNER', 'Initiating Intel RealSense D435i RGB-D scan...', 'tool');
+      try {
+        const res = await this._api('/api/scanner/scan', {
+          method: 'POST',
+          body: JSON.stringify({ scan_name: 'd435i_room_' + Date.now().toString().slice(-4) })
+        });
+        const d = res.data || {};
+        if (!res.ok || d.ok === false) {
+          const msg = d.message || d.detail || d.error || 'RealSense D435i camera not detected.';
+          this.toast(msg, 'amber');
+          this._appendFeed('SCANNER ERROR', msg, 'error');
+          this.el.bannerNoCameraMsg.textContent = msg + ' Click "Load Sample Room" to test immediately.';
+          this.el.bannerNoCamera.classList.remove('hidden');
+          this._fetchScannerStatus(false);
+          return;
+        }
+        this.toast('D435i 3D room scan complete!', 'ok');
+        this._appendFeed('SCANNER', '3D scan saved: ' + (d.scan_id || 'active'), 'path');
+        await Promise.all([this._fetchScans(), this._fetchCurrentScene()]);
+        this.scene.setCameraMode('overview');
+      } catch (err) {
+        this.toast('Scan request failed: ' + err.message, 'danger');
+      } finally {
+        this.el.btnScanRoom.disabled = false;
+      }
+    }
+
+    async _triggerSampleRoom() {
+      this.el.btnSampleRoom.disabled = true;
+      try {
+        const res = await this._api('/api/scanner/sample', {
+          method: 'POST',
+          body: JSON.stringify({ scan_name: 'sample_studio' })
+        });
+        const d = res.data || {};
+        if (!res.ok || d.ok === false) {
+          this.toast(d.error || d.detail || 'Failed to load sample room.', 'danger');
+          return;
+        }
+        this.toast('Loaded 3D Sample Studio Room!', 'ok');
+        this._appendFeed('SCENE', 'Loaded 3D Sample Studio Room with A* occupancy grid & semantic furniture.', 'path');
+        await Promise.all([this._fetchScans(), this._fetchCurrentScene()]);
+        this.scene.setCameraMode('overview');
+      } catch (err) {
+        this.toast('Sample room failed: ' + err.message, 'danger');
+      } finally {
+        this.el.btnSampleRoom.disabled = false;
+      }
+    }
+
+    async _activateScan(scanId) {
+      try {
+        const res = await this._api('/api/scans/' + encodeURIComponent(scanId) + '/activate', { method: 'POST' });
+        if (res.ok && res.data && res.data.ok !== false) {
+          this.toast('Switched to scan: ' + scanId, 'ok');
+          await this._fetchCurrentScene();
+          this.scene.setCameraMode('overview');
+        } else {
+          this.toast('Failed to activate scan: ' + scanId, 'danger');
+        }
+      } catch (err) {
+        this.toast('Activate scan error: ' + err.message, 'danger');
+      }
+    }
+
+    _togglePlaceLaptop() {
+      this._setPlaceLaptop(!this.scene.placementMode);
+    }
+
+    _setPlaceLaptop(active) {
+      this.scene.setPlacementMode(active);
+      this.el.btnPlaceLaptop.classList.toggle('active', active);
+      this.el.bannerPlaceLaptop.classList.toggle('hidden', !active);
+    }
+
+    async _persistLaptopPlacement(pose) {
+      this._setPlaceLaptop(false);
+      try {
+        const res = await this._api('/api/scene/laptop', {
+          method: 'POST',
+          body: JSON.stringify({
+            position: pose.position,
+            yaw: pose.yaw,
+            placed_on: pose.placed_on || 'manual'
+          })
+        });
+        if (res.ok && res.data && res.data.ok !== false) {
+          this.toast('Virtual Laptop placed on ' + (pose.placed_on || 'room surface') + '.', 'ok');
+          this._appendFeed(
+            'LAPTOP MOVED',
+            'Positioned at [' + pose.position.map((v) => v.toFixed(2)).join(', ') + '] on ' + (pose.placed_on || 'manual'),
+            'tool'
+          );
+        } else {
+          this.toast((res.data && (res.data.detail || res.data.error)) || 'Failed to save laptop position.', 'amber');
+        }
+      } catch (err) {
+        this.toast('Laptop placement error: ' + err.message, 'danger');
+      }
+    }
+
+    // ---- Chat & Realtime Transport (WebSocket + SSE Fallback) ----
+
+    _setWsPill(state, text) {
+      this.el.wsPill.classList.remove('ws-open', 'ws-sse', 'ws-connecting', 'ws-closed');
+      this.el.wsPill.classList.add('ws-' + state);
+      this.el.wsText.textContent = text;
+    }
+
+    _connectWebSocket() {
+      if (this._ws && (this._ws.readyState === WebSocket.OPEN || this._ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      const proto = global.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = proto + '//' + global.location.host + '/ws?session_id=' + encodeURIComponent(this.sessionId);
+      this._setWsPill('connecting', 'SYNC');
+
+      try {
+        const ws = new WebSocket(url);
+        this._ws = ws;
+
+        ws.onopen = () => {
+          this._wsRetryMs = 1000;
+          this._stopSSEFallback();
+          this._setWsPill('open', 'WS');
+        };
+
+        ws.onmessage = (evt) => {
+          try {
+            const msg = JSON.parse(evt.data);
+            this._handleRealtimeEvent(msg);
+          } catch (_e) {}
+        };
+
+        ws.onerror = () => {
+          this._startSSEFallback();
+        };
+
+        ws.onclose = () => {
+          this._ws = null;
+          this._startSSEFallback();
+          if (this._wsReconnectTimer) clearTimeout(this._wsReconnectTimer);
+          this._wsReconnectTimer = setTimeout(() => {
+            this._wsRetryMs = Math.min(10000, this._wsRetryMs * 1.5);
+            this._connectWebSocket();
+          }, this._wsRetryMs);
+        };
+      } catch (_e) {
+        this._startSSEFallback();
+      }
+    }
+
+    _startSSEFallback() {
+      if (this._sse || typeof global.EventSource !== 'function') {
+        if (!this._ws) this._setWsPill('closed', 'OFF');
+        return;
+      }
+      try {
+        const url = '/api/events?session_id=' + encodeURIComponent(this.sessionId);
+        const es = new EventSource(url);
+        this._sse = es;
+
+        es.onopen = () => {
+          if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+            this._setWsPill('sse', 'SSE');
+          }
+        };
+
+        es.onmessage = (evt) => {
+          try {
+            const msg = JSON.parse(evt.data);
+            this._handleRealtimeEvent(msg);
+          } catch (_e) {}
+        };
+
+        es.onerror = () => {
+          if (!this._ws || this._ws.readyState !== WebSocket.OPEN) {
+            this._setWsPill('closed', 'RETRY');
+          }
+        };
+      } catch (_e) {}
+    }
+
+    _stopSSEFallback() {
+      if (this._sse) {
+        try { this._sse.close(); } catch (_e) {}
+        this._sse = null;
+      }
+    }
+
+    async sendChat(message) {
+      const clean = String(message || '').trim();
+      if (!clean) return;
+
+      this._appendFeed('YOU', clean, 'user');
+      this._showSubtitle('YOU', clean, false);
+      this.el.btnSend.disabled = true;
+
+      // Prefer WebSocket if open; otherwise REST POST /api/chat
+      if (this._ws && this._ws.readyState === WebSocket.OPEN) {
+        try {
+          this._ws.send(JSON.stringify({
+            type: 'chat',
+            session_id: this.sessionId,
+            message: clean
+          }));
+          // Re-enable send button promptly while stream runs (state updates track activity)
+          setTimeout(() => { this.el.btnSend.disabled = false; }, 350);
+          return;
+        } catch (_e) {}
+      }
+
+      try {
+        const res = await this._api('/api/chat', {
+          method: 'POST',
+          body: JSON.stringify({
+            session_id: this.sessionId,
+            message: clean
+          })
+        });
+        const d = res.data || {};
+        if (!res.ok || d.ok === false) {
+          this._handleRealtimeEvent({
+            type: 'error',
+            code: d.code || 'chat_error',
+            message: d.message || d.detail || d.error || 'Agent request failed.'
+          });
+        } else if (d.reply && (!this._sse)) {
+          // If neither WS nor SSE delivered assistant_reply, show it here
+          this._handleRealtimeEvent({ type: 'assistant_reply', text: d.reply });
+        }
+      } catch (err) {
+        this._appendFeed('ERROR', err.message, 'error');
+      } finally {
+        this.el.btnSend.disabled = false;
+      }
+    }
+
+    _handleRealtimeEvent(ev) {
+      if (!ev || !ev.type) return;
+      const type = ev.type;
+
+      if (type === 'pong' || type === 'ping' || type === 'heartbeat') return;
+
+      if (type === 'state') {
+        const stateName = String(ev.state || ev.value || 'idle').toLowerCase();
+        this._setAgentStateUI(stateName);
+        this.scene.setAgentState(stateName);
+        return;
+      }
+
+      if (type === 'path_planned') {
+        const wps = ev.waypoints || [];
+        const dist = typeof ev.distance_m === 'number' ? ev.distance_m.toFixed(2) + 'm' : (wps.length + ' pts');
+        this.el.teleLastPath.textContent = dist;
+        this.scene.walkAlongPath(wps, ev.yaw);
+        this._appendFeed(
+          'A* PATH',
+          'Planned route to ' + (ev.target || 'destination') + ' (' + dist + ', ' + wps.length + ' waypoints)',
+          'path'
+        );
+        return;
+      }
+
+      if (type === 'avatar_move') {
+        if (Array.isArray(ev.position)) {
+          this.scene.setAvatarPose(ev.position, ev.yaw, false);
+        }
+        return;
+      }
+
+      if (type === 'object_highlight') {
+        const idOrName = ev.object_id || ev.name || ev.target || '';
+        this.scene.highlightObject(idOrName, ev);
+        this._highlightChip(idOrName);
+
+        let dimStr = '';
+        if (Array.isArray(ev.dimensions) && ev.dimensions.length >= 3) {
+          dimStr = ev.dimensions.map((v) => Number(v).toFixed(2)).join(' × ') + ' m';
+        } else if (ev.dimensions && typeof ev.dimensions === 'object') {
+          const d = ev.dimensions;
+          dimStr = [d.width || d.w, d.height || d.h, d.depth || d.d]
+            .filter((v) => v !== undefined)
+            .map((v) => Number(v).toFixed(2))
+            .join(' × ') + ' m';
+        }
+        const distStr = typeof ev.distance_m === 'number' ? ' • dist ' + ev.distance_m.toFixed(2) + 'm' : '';
+        this._appendFeed(
+          'INSPECT',
+          (ev.name || idOrName) + (dimStr ? ' — ' + dimStr : '') + distStr,
+          'inspect'
+        );
+        return;
+      }
+
+      if (type === 'laptop_screen') {
+        this._handleLaptopScreenEvent(ev);
+        return;
+      }
+
+      if (type === 'speak') {
+        const text = ev.text || ev.message || '';
+        if (text) {
+          this._lastSpeakTimestamp = Date.now();
+          this._showSubtitle('AGENT', text, true);
+          this.voice.speak(text, ev.audio_url || (this.config && this.config.tts_audio_url) || '');
+        }
+        return;
+      }
+
+      if (type === 'tool_start') {
+        const argsStr = ev.arguments ? JSON.stringify(ev.arguments) : '';
+        this._appendFeed('TOOL ▶ ' + (ev.tool || ev.name || 'action'), argsStr, 'tool');
+        return;
+      }
+
+      if (type === 'tool_result') {
+        const summary = typeof ev.result === 'string'
+          ? ev.result
+          : (ev.summary || (ev.result && (ev.result.message || ev.result.summary)) || JSON.stringify(ev.result || {}).slice(0, 180));
+        this._appendFeed('RESULT ✓ ' + (ev.tool || ev.name || 'tool'), summary, 'tool');
+        return;
+      }
+
+      if (type === 'assistant_reply') {
+        const reply = ev.text || ev.reply || ev.content || '';
+        if (reply) {
+          this._appendFeed('AGENT', reply, 'assistant');
+          this._showSubtitle('AGENT', reply, false);
+          // Speak reply if speak() tool wasn't just called within last 2 seconds
+          if (Date.now() - this._lastSpeakTimestamp > 2000 && this.voice.enabled) {
+            this.voice.speak(reply, (this.config && this.config.tts_audio_url) || '');
+          }
+        }
+        this.el.btnSend.disabled = false;
+        return;
+      }
+
+      if (type === 'scene_updated') {
+        this._fetchScans();
+        this._fetchCurrentScene();
+        return;
+      }
+
+      if (type === 'laptop_moved') {
+        if (Array.isArray(ev.position)) {
+          this.scene.setLaptopPose(ev.position, ev.yaw);
+        }
+        return;
+      }
+
+      if (type === 'error') {
+        const msg = ev.message || ev.detail || ev.error || 'Unknown agent error';
+        this._appendFeed('ERROR (' + (ev.code || 'err') + ')', msg, 'error');
+        this.toast(msg, 'danger');
+        if (ev.code === 'llm_unreachable' || String(ev.code || '').includes('llm')) {
+          this._setLlmPill('err', 'Unreachable');
+          this._showLlmErrorBanner(msg);
+        }
+        this.el.btnSend.disabled = false;
+      }
+    }
+
+    _handleLaptopScreenEvent(ev) {
+      this.scene.openLaptop(true);
+      this.scene.updateLaptopScreen(ev);
+
+      this.laptopState.open = true;
+      if (ev.query !== undefined) this.laptopState.query = ev.query;
+      if (ev.url !== undefined) this.laptopState.url = ev.url;
+      if (ev.title !== undefined) this.laptopState.title = ev.title;
+      if (ev.summary !== undefined) this.laptopState.summary = ev.summary;
+      if (Array.isArray(ev.results)) this.laptopState.results = ev.results;
+      if (typeof ev.embeddable_hint === 'boolean') {
+        this.laptopState.embeddable_hint = ev.embeddable_hint;
+      }
+
+      this._renderLaptopOverlay();
+
+      const action = ev.action || 'browse';
+      if (action === 'browse' || ev.url || (Array.isArray(ev.results) && ev.results.length > 0)) {
+        this._setLaptopOverlayExpanded(true);
+        const shouldZoom = ev.auto_zoom !== undefined
+          ? Boolean(ev.auto_zoom)
+          : (this.config ? this.config.auto_zoom_laptop !== false : true);
+        if (shouldZoom) {
+          this.scene.setCameraMode('laptop');
+        }
+      } else {
+        this.el.laptopDockPill.classList.remove('hidden');
+      }
+    }
+
+    _renderLaptopOverlay() {
+      const st = this.laptopState;
+      const title = st.title || st.query || st.url || 'Virtual Laptop Display';
+      this.el.laptopWindowTitle.textContent = title;
+      this.el.laptopDockLabel.textContent = 'Laptop: ' + String(title).slice(0, 28);
+      this.el.laptopUrlInput.value = st.url || st.query || '';
+
+      // External browser link
+      if (isSafeHttpUrl(st.url)) {
+        this.el.laptopExternalLink.href = st.url;
+        this.el.laptopExternalLink.classList.remove('hidden');
+        this.el.iframeFallbackLink.href = st.url;
+      } else {
+        this.el.laptopExternalLink.classList.add('hidden');
+      }
+
+      // 1. Search Results Tab
+      const results = Array.isArray(st.results) ? st.results : [];
+      this.el.laptopResultsCount.textContent = String(results.length);
+      this.el.laptopResultsList.innerHTML = '';
+
+      if (results.length === 0) {
+        this.el.laptopResultsList.innerHTML =
+          '<div class="empty-hint">No search result list for this view. Check Live Embed or Readable Summary.</div>';
+      } else {
+        results.forEach((item) => {
+          const card = document.createElement('div');
+          card.className = 'result-card';
+          const itemUrl = item.url || '';
+          card.innerHTML =
+            '<div class="result-card-title">' + escapeHtml(item.title || itemUrl || 'Untitled') + '</div>' +
+            '<div class="result-card-url">' + escapeHtml(itemUrl) + '</div>' +
+            '<div class="result-card-snippet">' + escapeHtml(item.snippet || '') + '</div>';
+
+          if (isSafeHttpUrl(itemUrl)) {
+            const actions = document.createElement('div');
+            actions.className = 'result-card-actions';
+
+            const loadBtn = document.createElement('button');
+            loadBtn.type = 'button';
+            loadBtn.className = 'mini-hud-btn btn-cyan';
+            loadBtn.textContent = 'Load on Laptop';
+            loadBtn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              this.sendChat('Open the laptop and browse ' + itemUrl);
+            });
+
+            const ext = document.createElement('a');
+            ext.href = itemUrl;
+            ext.target = '_blank';
+            ext.rel = 'noopener noreferrer';
+            ext.className = 'mini-hud-btn btn-external';
+            ext.textContent = 'Open in Browser ↗';
+            ext.addEventListener('click', (e) => e.stopPropagation());
+
+            actions.appendChild(loadBtn);
+            actions.appendChild(ext);
+            card.appendChild(actions);
+
+            card.addEventListener('click', () => {
+              this.sendChat('Open the laptop and browse ' + itemUrl);
+            });
+          }
+
+          this.el.laptopResultsList.appendChild(card);
+        });
+      }
+
+      // 2. Live Embedded iframe Tab + X-Frame-Options Fallback
+      if (isSafeHttpUrl(st.url)) {
+        this.el.laptopIframePlaceholder.classList.add('hidden');
+        if (st.embeddable_hint === false) {
+          this.el.iframeBlockedNotice.classList.remove('hidden');
+          // Avoid broken grey error box if site explicitly blocks embedding
+          this.el.laptopIframe.src = 'about:blank';
+        } else {
+          this.el.iframeBlockedNotice.classList.add('hidden');
+          this.el.laptopIframe.src = st.url;
+        }
+      } else {
+        this.el.iframeBlockedNotice.classList.add('hidden');
+        this.el.laptopIframePlaceholder.classList.remove('hidden');
+        this.el.laptopIframe.src = 'about:blank';
+      }
+
+      // 3. Readable Summary Tab
+      this.el.laptopSummaryMeta.textContent = (st.title ? st.title + ' — ' : '') + (st.url || st.query || '');
+      this.el.laptopSummaryText.textContent =
+        st.summary || (results.length ? 'Select a result or check the Search Results tab.' : 'No webpage summary extracted yet.');
+
+      // Choose the best default tab automatically
+      if (isSafeHttpUrl(st.url)) {
+        this._switchLaptopTab(st.embeddable_hint === false ? 'summary' : 'iframe');
+      } else if (results.length > 0) {
+        this._switchLaptopTab('results');
+      } else if (st.summary) {
+        this._switchLaptopTab('summary');
+      }
+    }
+
+    _setLaptopOverlayExpanded(expanded) {
+      this.laptopState.expanded = Boolean(expanded);
+      this.el.laptopOverlay.classList.toggle('hidden', !expanded);
+      this.el.laptopDockPill.classList.toggle('hidden', expanded);
+    }
+
+    _switchLaptopTab(tabName) {
+      document.querySelectorAll('.laptop-tab').forEach((t) => {
+        t.classList.toggle('active', t.getAttribute('data-laptop-tab') === tabName);
+      });
+      ['results', 'iframe', 'summary'].forEach((name) => {
+        const pane = document.getElementById('laptop-pane-' + name);
+        if (pane) pane.classList.toggle('active', name === tabName);
+      });
+    }
+
+    // ---- Settings Drawer ----
+
+    _openSettings() {
+      this._fetchConfig();
+      this.el.cfgTestResult.classList.add('hidden');
+      this.el.settingsBackdrop.classList.remove('hidden');
+      this.el.settingsDrawer.classList.add('open');
+      this.el.settingsDrawer.setAttribute('aria-hidden', 'false');
+    }
+
+    _closeSettings() {
+      this.el.settingsBackdrop.classList.add('hidden');
+      this.el.settingsDrawer.classList.remove('open');
+      this.el.settingsDrawer.setAttribute('aria-hidden', 'true');
+    }
+
+    _buildConfigPatch(extra) {
+      const patch = {
+        mode: this.el.cfgMode.value,
+        base_url: this.el.cfgBaseUrl.value.trim(),
+        model_name: this.el.cfgModelName.value.trim(),
+        max_steps: Math.max(1, Math.min(15, parseInt(this.el.cfgMaxSteps.value, 10) || 6)),
+        system_prompt: this.el.cfgSystemPrompt.value,
+        auto_zoom_laptop: this.el.cfgAutoZoom.checked,
+        demo_mode: this.el.cfgDemoMode.checked
+      };
+      const enteredKey = this.el.cfgApiKey.value.trim();
+      if (enteredKey) {
+        patch.api_key = enteredKey;
+      }
+      return Object.assign(patch, extra || {});
+    }
+
+    async _saveConfig() {
+      this.el.btnSaveConfig.disabled = true;
+      try {
+        const res = await this._api('/api/config', {
+          method: 'POST',
+          body: JSON.stringify(this._buildConfigPatch())
+        });
+        if (res.ok && res.data) {
+          this._applyConfigToUI(res.data.config || res.data);
+          this.toast('Settings saved.', 'ok');
+          if (!this.el.cfgDemoMode.checked) {
+            this._probeLlmStatus();
+          }
+        } else {
+          this.toast((res.data && (res.data.detail || res.data.error)) || 'Failed to save settings.', 'danger');
+        }
+      } catch (err) {
+        this.toast('Save failed: ' + err.message, 'danger');
+      } finally {
+        this.el.btnSaveConfig.disabled = false;
+      }
+    }
+
+    async _clearApiKey() {
+      try {
+        const res = await this._api('/api/config', {
+          method: 'POST',
+          body: JSON.stringify({ clear_api_key: true })
+        });
+        if (res.ok && res.data) {
+          this._applyConfigToUI(res.data.config || res.data);
+          this.toast('Stored API key cleared.', 'amber');
+        }
+      } catch (err) {
+        this.toast('Clear key failed: ' + err.message, 'danger');
+      }
+    }
+
+    async _enableDemoModeQuick() {
+      try {
+        const res = await this._api('/api/config', {
+          method: 'POST',
+          body: JSON.stringify({ demo_mode: true })
+        });
+        if (res.ok && res.data) {
+          this._applyConfigToUI(res.data.config || res.data);
+          this.el.bannerLlmError.classList.add('hidden');
+          this.toast('Demo Mode enabled — real local room tools active offline!', 'ok');
+        }
+      } catch (err) {
+        this.toast('Could not enable Demo Mode: ' + err.message, 'danger');
+      }
+    }
+
+    async _testConfigConnection() {
+      this.el.btnTestConfig.disabled = true;
+      this.el.cfgTestResult.classList.remove('hidden', 'ok', 'err');
+      this.el.cfgTestResult.textContent = 'Testing connection...';
+      try {
+        // Save first if user typed changes so test checks current form, or pass patch directly
+        const res = await this._api('/api/config/test', {
+          method: 'POST',
+          body: JSON.stringify(this._buildConfigPatch())
+        });
+        const d = res.data || {};
+        if (d.ok) {
+          this.el.cfgTestResult.classList.add('ok');
+          this.el.cfgTestResult.textContent = '✓ Connected: ' + (d.message || d.detail || 'Endpoint healthy');
+          this._setLlmPill('ok', this.el.cfgModelName.value.trim() || 'Online');
+          this.el.bannerLlmError.classList.add('hidden');
+        } else {
+          this.el.cfgTestResult.classList.add('err');
+          const msg = d.message || d.detail || d.error || 'Connection failed';
+          this.el.cfgTestResult.textContent = '✕ ' + msg;
+          this._setLlmPill('err', 'Unreachable');
+        }
+      } catch (err) {
+        this.el.cfgTestResult.classList.add('err');
+        this.el.cfgTestResult.textContent = '✕ ' + err.message;
+      } finally {
+        this.el.btnTestConfig.disabled = false;
+      }
+    }
+
+    // ---- UI Helpers ----
+
+    _setAgentStateUI(stateName) {
+      const clean = String(stateName || 'idle').toLowerCase();
+      this.el.stateText.textContent = clean.toUpperCase();
+      this.el.statePill.className = 'state-pill state-' + clean;
+    }
+
+    _highlightCameraPreset(mode) {
+      this.el.cameraBar.querySelectorAll('.preset-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-camera') === mode);
+      });
+    }
+
+    _highlightChip(idOrName) {
+      const target = String(idOrName || '').toLowerCase();
+      this.el.roomObjectsChips.querySelectorAll('.obj-chip').forEach((chip) => {
+        const cid = chip.dataset.objectId || '';
+        const txt = chip.textContent.toLowerCase();
+        chip.classList.toggle('highlighted', Boolean(target) && (cid === target || txt.includes(target)));
+      });
+    }
+
+    _showSubtitle(role, text, animateBars) {
+      this.el.subtitleRole.textContent = role;
+      this.el.subtitleText.textContent = text;
+      this.el.subtitleBar.classList.remove('hidden');
+      this.el.subtitleVoiceBars.classList.toggle('active', Boolean(animateBars));
+    }
+
+    _appendFeed(tag, text, kind) {
+      const item = document.createElement('div');
+      item.className = 'feed-item feed-' + (kind || 'system');
+      item.innerHTML =
+        '<div class="feed-meta"><span>' + escapeHtml(tag) + '</span><span>' + nowStamp() + '</span></div>' +
+        '<div class="feed-text">' + escapeHtml(text) + '</div>';
+      this.el.actionFeed.appendChild(item);
+      this.el.actionFeed.scrollTop = this.el.actionFeed.scrollHeight;
+    }
+
+    _populateVoicePicker(voices) {
+      const sel = this.el.cfgTtsVoice;
+      const current = this.voice.selectedVoiceURI || localStorage.getItem(VOICE_PREF_KEY) || '';
+      sel.innerHTML = '<option value="">System Default Voice</option>';
+      (voices || []).forEach((v) => {
+        const opt = document.createElement('option');
+        opt.value = v.voiceURI || v.name;
+        opt.textContent = v.name + (v.lang ? ' (' + v.lang + ')' : '');
+        if (opt.value === current) opt.selected = true;
+        sel.appendChild(opt);
+      });
+    }
+
+    toast(message, variant) {
+      const div = document.createElement('div');
+      div.className = 'toast' + (variant ? ' toast-' + variant : '');
+      div.textContent = message;
+      this.el.toastContainer.appendChild(div);
+      setTimeout(() => {
+        div.remove();
+      }, 4200);
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    global.roomTwinApp = new RoomTwinApp();
+  });
+})(window);
