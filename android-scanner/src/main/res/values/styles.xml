@@ -6,6 +6,5 @@
         <item name="colorAccent">@color/hud_amber</item>
         <item name="android:windowBackground">@color/bg_void</item>
         <item name="android:windowFullscreen">true</item>
-        <item name="android:windowKeepScreenOn">true</item>
     </style>
 </resources>
