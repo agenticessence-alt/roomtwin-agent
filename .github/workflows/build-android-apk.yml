@@ -67,6 +67,10 @@ jobs:
             "${LRS_ANDROID}/librealsense/build.gradle"
           grep -n "abiFilters" "${LRS_ANDROID}/librealsense/build.gradle"
 
+          # Patch upstream IntelRealSense/librealsense Option.java semicolon typo (OPTION_SAFETY_MODE(96); -> ,)
+          sed -i 's/OPTION_SAFETY_MODE(96);/OPTION_SAFETY_MODE(96),/' \
+            "${LRS_ANDROID}/librealsense/src/main/java/com/intel/realsense/librealsense/Option.java"
+
           # Give Gradle ample heap for AGP 8.9.1 + native build
           sed -i "s/org.gradle.jvmargs=-Xmx1536m/org.gradle.jvmargs=-Xmx4096m/" \
             "${LRS_ANDROID}/gradle.properties"
