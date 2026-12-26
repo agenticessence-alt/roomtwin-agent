@@ -1399,5 +1399,276 @@ class TestAndroidRGBDIngest(unittest.TestCase):
             gc.collect()
 
 
+class TestRoomFileUpload(unittest.TestCase):
+    """Tests for uploading downloaded .ply (ASCII & binary) and .glb room files via RoomScanner and FastAPI."""
+
+    def _build_binary_le_ply(self, points: np.ndarray, colors_u8: np.ndarray) -> bytes:
+        pts = np.asarray(points, dtype="<f4").reshape(-1, 3)
+        cols = np.asarray(colors_u8, dtype=np.uint8).reshape(-1, 3)
+        n = pts.shape[0]
+        header = (
+            "ply\n"
+            "format binary_little_endian 1.0\n"
+            f"element vertex {n}\n"
+            "property float x\n"
+            "property float y\n"
+            "property float z\n"
+            "property uchar red\n"
+            "property uchar green\n"
+            "property uchar blue\n"
+            "end_header\n"
+        ).encode("ascii")
+        rec_dtype = np.dtype(
+            [("x", "<f4"), ("y", "<f4"), ("z", "<f4"), ("r", "u1"), ("g", "u1"), ("b", "u1")]
+        )
+        arr = np.empty(n, dtype=rec_dtype)
+        arr["x"], arr["y"], arr["z"] = pts[:, 0], pts[:, 1], pts[:, 2]
+        arr["r"], arr["g"], arr["b"] = cols[:, 0], cols[:, 1], cols[:, 2]
+        return header + arr.tobytes()
+
+    def _build_glb_custom(self, points: np.ndarray, colors_u8: np.ndarray | None = None) -> bytes:
+        pts = np.ascontiguousarray(np.asarray(points, dtype="<f4").reshape(-1, 3))
+        n = int(pts.shape[0])
+        pos_bytes = pts.tobytes()
+        buffer_views: list[dict[str, Any]] = [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_bytes), "target": 34962}
+        ]
+        accessors: list[dict[str, Any]] = [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": n,
+                "type": "VEC3",
+                "min": [float(v) for v in pts.min(axis=0)],
+                "max": [float(v) for v in pts.max(axis=0)],
+            }
+        ]
+        attrs: dict[str, int] = {"POSITION": 0}
+        bin_data = pos_bytes
+
+        if colors_u8 is not None:
+            cols = np.ascontiguousarray(np.asarray(colors_u8, dtype=np.uint8).reshape(-1, 3))
+            col_bytes = cols.tobytes()
+            pad_mid = (-len(bin_data)) % 4
+            if pad_mid:
+                bin_data += b"\x00" * pad_mid
+            col_offset = len(bin_data)
+            bin_data += col_bytes
+            buffer_views.append(
+                {"buffer": 0, "byteOffset": col_offset, "byteLength": len(col_bytes), "target": 34962}
+            )
+            accessors.append(
+                {
+                    "bufferView": 1,
+                    "componentType": 5121,  # UNSIGNED_BYTE
+                    "normalized": True,
+                    "count": n,
+                    "type": "VEC3",
+                }
+            )
+            attrs["COLOR_0"] = 1
+
+        bin_pad = (-len(bin_data)) % 4
+        if bin_pad:
+            bin_data += b"\x00" * bin_pad
+
+        doc = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": attrs, "mode": 0}]}],
+            "buffers": [{"byteLength": len(bin_data)}],
+            "bufferViews": buffer_views,
+            "accessors": accessors,
+        }
+        json_bytes = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        json_pad = (-len(json_bytes)) % 4
+        if json_pad:
+            json_bytes += b" " * json_pad
+
+        total = 12 + 8 + len(json_bytes) + 8 + len(bin_data)
+        return (
+            struct.pack("<4sII", b"glTF", 2, total)
+            + struct.pack("<II", len(json_bytes), 0x4E4F534A)
+            + json_bytes
+            + struct.pack("<II", len(bin_data), 0x004E4942)
+            + bin_data
+        )
+
+    def test_upload_ply_and_glb_via_fastapi_and_ws_broadcast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Generate sample room artifacts in a separate source directory so we upload them into a clean server
+            src_scanner = RoomScanner(root / "source_scans")
+            sample = src_scanner.generate_sample_room("sample_studio")
+            self.assertTrue(sample["ok"])
+            ply_bytes = Path(sample["artifacts"]["ply"]).read_bytes()
+            glb_bytes = Path(sample["artifacts"]["glb"]).read_bytes()
+
+            cfg_store = ConfigStore(root / "config.json", env_path=root / ".env")
+            memory = SessionMemory(root / "data" / "sessions.db")
+            scans_dir = root / "scans"
+            scanner = RoomScanner(scans_dir)
+            app = create_app(
+                base_dir=REPO_ROOT,
+                config_store=cfg_store,
+                memory=memory,
+                scanner=scanner,
+            )
+
+            with mock.patch("backend.scanner.rs", None), mock.patch("backend.scanner.o3d", None):
+                with TestClient(app) as client:
+                    # 1. Reject unsupported extensions cleanly
+                    r_bad_ext = client.post(
+                        "/api/scanner/upload",
+                        json={
+                            "filename": "room.obj",
+                            "content_b64": base64.b64encode(b"v 0 0 0\n").decode("ascii"),
+                        },
+                    )
+                    self.assertEqual(r_bad_ext.status_code, 400)
+                    self.assertFalse(r_bad_ext.json()["ok"])
+                    self.assertEqual(r_bad_ext.json()["code"], "unsupported_file_type")
+
+                    # Reject corrupt PLY & invalid base64
+                    r_corrupt = client.post(
+                        "/api/scanner/upload",
+                        json={
+                            "filename": "broken.ply",
+                            "content_b64": base64.b64encode(b"not a ply file").decode("ascii"),
+                        },
+                    )
+                    self.assertEqual(r_corrupt.status_code, 400)
+                    self.assertFalse(r_corrupt.json()["ok"])
+                    self.assertEqual(r_corrupt.json()["code"], "invalid_file")
+
+                    r_bad_b64 = client.post(
+                        "/api/scanner/upload",
+                        json={"filename": "room.ply", "content_b64": "!!!not-base64!!!"},
+                    )
+                    self.assertEqual(r_bad_b64.status_code, 400)
+                    self.assertEqual(r_bad_b64.json()["code"], "invalid_base64")
+
+                    # Reject oversized (>30 MB) base64 payload cleanly with HTTP 413
+                    oversized_b64 = "A" * (41 * 1024 * 1024)
+                    r_big = client.post(
+                        "/api/scanner/upload",
+                        json={"filename": "huge.ply", "content_b64": oversized_b64},
+                    )
+                    self.assertEqual(r_big.status_code, 413)
+                    self.assertFalse(r_big.json()["ok"])
+                    self.assertEqual(r_big.json()["code"], "file_too_large")
+
+                    # 2. Upload ASCII .ply AND binary .glb with live WebSocket listener verifying scene_updated
+                    with client.websocket_connect("/ws?session_id=upload-ws") as ws:
+                        # Upload scene.ply (also exercises data-URL prefix stripping)
+                        ply_b64 = "data:application/octet-stream;base64," + base64.b64encode(ply_bytes).decode("ascii")
+                        r_ply = client.post(
+                            "/api/scanner/upload",
+                            json={
+                                "filename": "downloaded_room.ply",
+                                "content_b64": ply_b64,
+                                "scan_name": "my_uploaded_ply",
+                            },
+                        )
+                        self.assertEqual(r_ply.status_code, 200, r_ply.text)
+                        ply_res = r_ply.json()
+                        self.assertTrue(ply_res["ok"])
+                        self.assertEqual(ply_res["source"], "uploaded_file")
+                        self.assertGreater(ply_res["point_count"], 1000)
+                        self.assertGreaterEqual(ply_res["object_count"], 2)
+
+                        ws_ev_ply = ws.receive_json()
+                        self.assertEqual(ws_ev_ply, {"type": "scene_updated", "scan_id": ply_res["scan_id"]})
+
+                        # Verify all 5 standard artifacts + active.json exist on disk
+                        ply_scan_dir = scans_dir / ply_res["scan_id"]
+                        for fname in ("scene.ply", "scene.glb", "scene_objects.json", "occupancy_grid.json", "scene_points.json"):
+                            self.assertTrue((ply_scan_dir / fname).is_file(), f"Missing {fname} after PLY upload")
+                            self.assertGreater((ply_scan_dir / fname).stat().st_size, 0)
+                        self.assertTrue((scans_dir / "active.json").is_file())
+
+                        # Upload scene.glb
+                        glb_b64 = base64.b64encode(glb_bytes).decode("ascii")
+                        r_glb = client.post(
+                            "/api/scanner/upload",
+                            json={
+                                "filename": "downloaded_room.glb",
+                                "content_b64": glb_b64,
+                                "scan_name": "my_uploaded_glb",
+                            },
+                        )
+                        self.assertEqual(r_glb.status_code, 200, r_glb.text)
+                        glb_res = r_glb.json()
+                        self.assertTrue(glb_res["ok"])
+                        self.assertEqual(glb_res["source"], "uploaded_file")
+                        self.assertGreater(glb_res["point_count"], 1000)
+                        self.assertGreaterEqual(glb_res["object_count"], 2)
+
+                        ws_ev_glb = ws.receive_json()
+                        self.assertEqual(ws_ev_glb, {"type": "scene_updated", "scan_id": glb_res["scan_id"]})
+
+                        glb_scan_dir = scans_dir / glb_res["scan_id"]
+                        for fname in ("scene.ply", "scene.glb", "scene_objects.json", "occupancy_grid.json", "scene_points.json"):
+                            self.assertTrue((glb_scan_dir / fname).is_file(), f"Missing {fname} after GLB upload")
+                            self.assertGreater((glb_scan_dir / fname).stat().st_size, 0)
+
+                    # Verify active scene reflects the latest uploaded GLB and has leveled floor_y = 0.0
+                    cur = client.get("/api/scene/current").json()
+                    self.assertTrue(cur["ok"])
+                    self.assertEqual(cur["scan_id"], glb_res["scan_id"])
+                    self.assertEqual(cur["source"], "uploaded_file")
+                    self.assertEqual(cur["floor_y"], 0.0)
+
+            gc.collect()
+
+    def test_binary_ply_and_uint8_or_colorless_glb_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scanner = RoomScanner(Path(tmp) / "scans")
+            rng = np.random.default_rng(7)
+
+            # Synthetic floor at y = -0.35m + a table cluster above it so RANSAC leveling & clustering work
+            fx = rng.uniform(-2.0, 2.0, 900)
+            fz = rng.uniform(-2.0, 2.0, 900)
+            fy = np.full(900, -0.35) + rng.normal(0.0, 0.004, 900)
+            floor_pts = np.stack([fx, fy, fz], axis=1)
+
+            tx = rng.uniform(-0.5, 0.5, 400)
+            tz = rng.uniform(-1.5, -0.8, 400)
+            ty = rng.uniform(-0.35 + 0.18, -0.35 + 0.76, 400)
+            table_pts = np.stack([tx, ty, tz], axis=1)
+
+            pts = np.vstack([floor_pts, table_pts]).astype(np.float32)
+            cols_u8 = np.full((pts.shape[0], 3), [120, 180, 220], dtype=np.uint8)
+
+            # 1. Binary little-endian PLY
+            bin_ply = self._build_binary_le_ply(pts, cols_u8)
+            r_bin = scanner.import_point_cloud_file("binary_scan.ply", bin_ply)
+            self.assertTrue(r_bin["ok"], r_bin)
+            self.assertEqual(r_bin["source"], "uploaded_file")
+            self.assertGreater(r_bin["point_count"], 200)
+            self.assertEqual(r_bin["scene"]["floor_y"], 0.0)
+
+            # 2. GLB with UNSIGNED_BYTE COLOR_0
+            glb_u8 = self._build_glb_custom(pts, cols_u8)
+            r_u8 = scanner.import_point_cloud_file("u8_colors.glb", glb_u8)
+            self.assertTrue(r_u8["ok"], r_u8)
+            self.assertEqual(r_u8["source"], "uploaded_file")
+            self.assertGreater(r_u8["point_count"], 200)
+
+            # 3. GLB without COLOR_0 accessor (must fill default color cleanly)
+            glb_nocol = self._build_glb_custom(pts, colors_u8=None)
+            r_nocol = scanner.import_point_cloud_file("no_colors.glb", glb_nocol)
+            self.assertTrue(r_nocol["ok"], r_nocol)
+            self.assertEqual(r_nocol["source"], "uploaded_file")
+            self.assertGreater(r_nocol["point_count"], 200)
+
+            # 4. Empty bytes rejected cleanly
+            r_empty = scanner.import_point_cloud_file("empty.ply", b"")
+            self.assertFalse(r_empty["ok"])
+            self.assertEqual(r_empty["code"], "empty_file")
+
+
 if __name__ == "__main__":
     unittest.main()

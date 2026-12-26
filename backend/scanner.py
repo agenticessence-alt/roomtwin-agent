@@ -206,6 +206,481 @@ def _write_pointcloud_glb(path: Path, points: np.ndarray, colors: np.ndarray, no
     _atomic_write_bytes(path, header + json_chunk + bin_chunk)
 
 
+_PLY_TYPE_MAP: dict[str, str] = {
+    "char": "i1",
+    "int8": "i1",
+    "uchar": "u1",
+    "uint8": "u1",
+    "short": "i2",
+    "int16": "i2",
+    "ushort": "u2",
+    "uint16": "u2",
+    "int": "i4",
+    "int32": "i4",
+    "uint": "u4",
+    "uint32": "u4",
+    "float": "f4",
+    "float32": "f4",
+    "double": "f8",
+    "float64": "f8",
+}
+
+_GLTF_COMPONENT_DTYPES: dict[int, str] = {
+    5120: "<i1",
+    5121: "<u1",
+    5122: "<i2",
+    5123: "<u2",
+    5125: "<u4",
+    5126: "<f4",
+}
+
+_GLTF_TYPE_COUNTS: dict[str, int] = {
+    "SCALAR": 1,
+    "VEC2": 2,
+    "VEC3": 3,
+    "VEC4": 4,
+    "MAT2": 4,
+    "MAT3": 9,
+    "MAT4": 16,
+}
+
+_DEFAULT_POINT_COLOR = np.array([0.65, 0.72, 0.80], dtype=np.float32)
+_MAX_IMPORT_VERTICES = 5_000_000
+
+
+def _normalize_rgb_array(raw_rgb: np.ndarray, is_integer_type: bool = False, dtype_code: str = "f4") -> np.ndarray:
+    """Normalize an (N, 3) RGB array to float32 in [0.0, 1.0]."""
+    arr = np.asarray(raw_rgb, dtype=np.float32).reshape(-1, 3)
+    if arr.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    if is_integer_type:
+        if dtype_code in ("u2", "i2") and float(np.nanmax(arr)) > 255.0:
+            arr = arr / 65535.0
+        else:
+            arr = arr / 255.0
+    else:
+        max_val = float(np.nanmax(arr)) if np.any(np.isfinite(arr)) else 1.0
+        if max_val > 1.01:
+            arr = arr / (65535.0 if max_val > 255.5 else 255.0)
+    return np.clip(np.nan_to_num(arr, nan=0.7, posinf=1.0, neginf=0.0), 0.0, 1.0).astype(np.float32)
+
+
+def _find_ply_color_triplets(prop_names: list[str]) -> Optional[tuple[str, str, str]]:
+    """Return matching RGB property name triplet if present in PLY vertex properties."""
+    name_set = set(prop_names)
+    for triplet in (
+        ("red", "green", "blue"),
+        ("diffuse_red", "diffuse_green", "diffuse_blue"),
+        ("r", "g", "b"),
+    ):
+        if all(col in name_set for col in triplet):
+            return triplet
+    return None
+
+
+def _parse_ply_bytes(raw_bytes: bytes) -> tuple[np.ndarray, np.ndarray]:
+    """Parse an ASCII or binary (little/big-endian) PLY file into (points, colors) float32 arrays."""
+    if not raw_bytes or len(raw_bytes) < 12:
+        raise ValueError("PLY file is empty or too short.")
+
+    # Scan header line-by-line on raw bytes so binary data after end_header is untouched.
+    header_lines: list[str] = []
+    pos = 0
+    end_header_found = False
+    n_bytes = len(raw_bytes)
+    while pos < n_bytes:
+        nl = raw_bytes.find(b"\n", pos)
+        if nl == -1:
+            line_bytes = raw_bytes[pos:]
+            pos = n_bytes
+        else:
+            line_bytes = raw_bytes[pos:nl]
+            pos = nl + 1
+        line_str = line_bytes.rstrip(b"\r").decode("ascii", errors="strict").strip()
+        header_lines.append(line_str)
+        if line_str == "end_header":
+            end_header_found = True
+            break
+        if len(header_lines) > 2048:
+            raise ValueError("PLY header exceeds maximum supported line count.")
+
+    if not end_header_found or not header_lines or header_lines[0] != "ply":
+        raise ValueError("Invalid PLY header (missing 'ply' magic or 'end_header').")
+
+    body_offset = pos
+    ply_format: Optional[str] = None
+    elements: list[dict[str, Any]] = []
+    current_element: Optional[dict[str, Any]] = None
+
+    for line in header_lines[1:-1]:
+        if not line or line.startswith("comment") or line.startswith("obj_info"):
+            continue
+        parts = line.split()
+        head = parts[0]
+        if head == "format" and len(parts) >= 2:
+            ply_format = parts[1]
+        elif head == "element" and len(parts) >= 3:
+            count = int(parts[2])
+            if count < 0:
+                raise ValueError(f"Negative element count in PLY header: {count}")
+            current_element = {"name": parts[1], "count": count, "properties": []}
+            elements.append(current_element)
+        elif head == "property" and current_element is not None:
+            if len(parts) >= 5 and parts[1] == "list":
+                current_element["properties"].append(
+                    {"kind": "list", "count_type": parts[2], "item_type": parts[3], "name": parts[4]}
+                )
+            elif len(parts) >= 3:
+                current_element["properties"].append({"kind": "scalar", "type": parts[1], "name": parts[2]})
+
+    if ply_format not in ("ascii", "binary_little_endian", "binary_big_endian"):
+        raise ValueError(f"Unsupported or missing PLY format: {ply_format!r}")
+
+    vertex_idx = next((i for i, el in enumerate(elements) if el["name"] == "vertex"), None)
+    if vertex_idx is None:
+        raise ValueError("PLY header contains no 'vertex' element.")
+
+    vertex_el = elements[vertex_idx]
+    vertex_count = int(vertex_el["count"])
+    if vertex_count <= 0:
+        raise ValueError("PLY file contains 0 vertices.")
+    if vertex_count > _MAX_IMPORT_VERTICES:
+        raise ValueError(f"PLY vertex count {vertex_count} exceeds maximum supported ({_MAX_IMPORT_VERTICES}).")
+
+    scalar_props: list[tuple[str, str]] = []
+    for prop in vertex_el["properties"]:
+        if prop["kind"] != "scalar":
+            raise ValueError("List properties inside PLY 'vertex' element are not supported.")
+        ptype = prop["type"]
+        if ptype not in _PLY_TYPE_MAP:
+            raise ValueError(f"Unsupported PLY property type: {ptype!r}")
+        scalar_props.append((prop["name"], _PLY_TYPE_MAP[ptype]))
+
+    prop_names = [name for name, _ in scalar_props]
+    prop_type_map = {name: code for name, code in scalar_props}
+    for axis in ("x", "y", "z"):
+        if axis not in prop_type_map:
+            raise ValueError(f"PLY vertex element is missing required '{axis}' property.")
+    color_triplet = _find_ply_color_triplets(prop_names)
+
+    if ply_format == "ascii":
+        body_text = raw_bytes[body_offset:].decode("utf-8", errors="replace")
+        skip_lines = sum(int(el["count"]) for el in elements[:vertex_idx])
+        raw_lines = [ln for ln in body_text.splitlines() if ln.strip()]
+        vertex_lines = raw_lines[skip_lines : skip_lines + vertex_count]
+        if not vertex_lines:
+            raise ValueError("PLY ASCII body contains no vertex rows.")
+
+        n_props = len(scalar_props)
+        ix = prop_names.index("x")
+        iy = prop_names.index("y")
+        iz = prop_names.index("z")
+        ic = tuple(prop_names.index(c) for c in color_triplet) if color_triplet is not None else None
+
+        # Fast path: contiguous numeric table parsed in C via np.fromstring
+        parsed_matrix: Optional[np.ndarray] = None
+        if len(vertex_lines) == vertex_count:
+            flat = np.fromstring(" ".join(vertex_lines), dtype=np.float32, sep=" ")
+            if flat.size == vertex_count * n_props:
+                parsed_matrix = flat.reshape((vertex_count, n_props))
+
+        if parsed_matrix is not None:
+            pts = parsed_matrix[:, [ix, iy, iz]].astype(np.float32)
+            if ic is not None:
+                c_code = prop_type_map[color_triplet[0]]  # type: ignore[index]
+                is_int = c_code[0] in ("u", "i")
+                cols = _normalize_rgb_array(parsed_matrix[:, list(ic)], is_integer_type=is_int, dtype_code=c_code)
+            else:
+                cols = np.broadcast_to(_DEFAULT_POINT_COLOR, (pts.shape[0], 3)).copy()
+        else:
+            pts_rows: list[tuple[float, float, float]] = []
+            col_rows: list[tuple[float, float, float]] = []
+            req_idx = max(ix, iy, iz, *(ic or (0,)))
+            for ln in vertex_lines:
+                toks = ln.split()
+                if len(toks) <= req_idx:
+                    continue
+                try:
+                    pts_rows.append((float(toks[ix]), float(toks[iy]), float(toks[iz])))
+                    if ic is not None:
+                        col_rows.append((float(toks[ic[0]]), float(toks[ic[1]]), float(toks[ic[2]])))
+                except ValueError:
+                    continue
+            if not pts_rows:
+                raise ValueError("PLY ASCII vertex rows could not be parsed as numbers.")
+            pts = np.asarray(pts_rows, dtype=np.float32)
+            if ic is not None and len(col_rows) == len(pts_rows):
+                c_code = prop_type_map[color_triplet[0]]  # type: ignore[index]
+                is_int = c_code[0] in ("u", "i")
+                cols = _normalize_rgb_array(np.asarray(col_rows, dtype=np.float32), is_integer_type=is_int, dtype_code=c_code)
+            else:
+                cols = np.broadcast_to(_DEFAULT_POINT_COLOR, (pts.shape[0], 3)).copy()
+        return pts, cols
+
+    # Binary PLY (little-endian or big-endian)
+    endian = "<" if ply_format == "binary_little_endian" else ">"
+    data_offset = body_offset
+    for pre_el in elements[:vertex_idx]:
+        pre_fields: list[tuple[str, str]] = []
+        for prop in pre_el["properties"]:
+            if prop["kind"] != "scalar" or prop["type"] not in _PLY_TYPE_MAP:
+                raise ValueError("Unsupported non-scalar element preceding 'vertex' in binary PLY.")
+            pre_fields.append((prop["name"], endian + _PLY_TYPE_MAP[prop["type"]]))
+        pre_dtype = np.dtype(pre_fields)
+        data_offset += int(pre_el["count"]) * pre_dtype.itemsize
+
+    vertex_dtype = np.dtype([(name, endian + code) for name, code in scalar_props])
+    required_bytes = data_offset + vertex_count * vertex_dtype.itemsize
+    if required_bytes > n_bytes:
+        raise ValueError(
+            f"Truncated binary PLY payload: need {required_bytes} bytes, got {n_bytes}."
+        )
+
+    verts = np.frombuffer(raw_bytes, dtype=vertex_dtype, count=vertex_count, offset=data_offset)
+    pts = np.stack(
+        [
+            verts["x"].astype(np.float32),
+            verts["y"].astype(np.float32),
+            verts["z"].astype(np.float32),
+        ],
+        axis=1,
+    ).astype(np.float32)
+
+    if color_triplet is not None:
+        raw_cols = np.stack(
+            [
+                verts[color_triplet[0]].astype(np.float32),
+                verts[color_triplet[1]].astype(np.float32),
+                verts[color_triplet[2]].astype(np.float32),
+            ],
+            axis=1,
+        )
+        c_code = prop_type_map[color_triplet[0]]
+        is_int = c_code[0] in ("u", "i")
+        cols = _normalize_rgb_array(raw_cols, is_integer_type=is_int, dtype_code=c_code)
+    else:
+        cols = np.broadcast_to(_DEFAULT_POINT_COLOR, (pts.shape[0], 3)).copy()
+
+    return pts, cols
+
+
+def _gltf_node_local_matrix(node: dict[str, Any]) -> np.ndarray:
+    """Compute a 4x4 float64 local transform matrix for a glTF 2.0 node."""
+    if "matrix" in node and isinstance(node["matrix"], list) and len(node["matrix"]) == 16:
+        # glTF matrices are column-major
+        return np.asarray(node["matrix"], dtype=np.float64).reshape((4, 4), order="F")
+
+    mat = np.eye(4, dtype=np.float64)
+    if "scale" in node and isinstance(node["scale"], list) and len(node["scale"]) >= 3:
+        sx, sy, sz = (float(node["scale"][0]), float(node["scale"][1]), float(node["scale"][2]))
+        mat = mat @ np.diag([sx, sy, sz, 1.0])
+
+    if "rotation" in node and isinstance(node["rotation"], list) and len(node["rotation"]) >= 4:
+        qx, qy, qz, qw = (float(v) for v in node["rotation"][:4])
+        qnorm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        if qnorm > 1e-8:
+            qx, qy, qz, qw = qx / qnorm, qy / qnorm, qz / qnorm, qw / qnorm
+            rot = np.array(
+                [
+                    [1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy - qz * qw), 2.0 * (qx * qz + qy * qw), 0.0],
+                    [2.0 * (qx * qy + qz * qw), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz - qx * qw), 0.0],
+                    [2.0 * (qx * qz - qy * qw), 2.0 * (qy * qz + qx * qw), 1.0 - 2.0 * (qx * qx + qy * qy), 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ],
+                dtype=np.float64,
+            )
+            mat = rot @ mat
+
+    if "translation" in node and isinstance(node["translation"], list) and len(node["translation"]) >= 3:
+        tx, ty, tz = (float(node["translation"][0]), float(node["translation"][1]), float(node["translation"][2]))
+        t_mat = np.eye(4, dtype=np.float64)
+        t_mat[:3, 3] = [tx, ty, tz]
+        mat = t_mat @ mat
+
+    return mat
+
+
+def _read_gltf_accessor(gltf_doc: dict[str, Any], bin_data: bytes, accessor_idx: int) -> tuple[np.ndarray, int]:
+    """Read a glTF 2.0 accessor into a contiguous NumPy array and return (array, componentType)."""
+    accessors = gltf_doc.get("accessors") or []
+    buffer_views = gltf_doc.get("bufferViews") or []
+    if not (0 <= accessor_idx < len(accessors)):
+        raise ValueError(f"Invalid glTF accessor index: {accessor_idx}")
+
+    acc = accessors[accessor_idx]
+    comp_type = int(acc.get("componentType", 0))
+    if comp_type not in _GLTF_COMPONENT_DTYPES:
+        raise ValueError(f"Unsupported glTF accessor componentType: {comp_type}")
+    acc_type = str(acc.get("type") or "")
+    if acc_type not in _GLTF_TYPE_COUNTS:
+        raise ValueError(f"Unsupported glTF accessor type: {acc_type!r}")
+
+    count = int(acc.get("count", 0))
+    if count < 0 or count > _MAX_IMPORT_VERTICES:
+        raise ValueError(f"Invalid glTF accessor vertex count: {count}")
+
+    num_comp = _GLTF_TYPE_COUNTS[acc_type]
+    dtype = np.dtype(_GLTF_COMPONENT_DTYPES[comp_type])
+    if count == 0:
+        return np.zeros((0, num_comp), dtype=dtype), comp_type
+
+    bv_idx = acc.get("bufferView")
+    if bv_idx is None or not (0 <= int(bv_idx) < len(buffer_views)):
+        raise ValueError(f"glTF accessor {accessor_idx} is missing a valid bufferView.")
+    bv = buffer_views[int(bv_idx)]
+
+    bv_offset = int(bv.get("byteOffset", 0))
+    acc_offset = int(acc.get("byteOffset", 0))
+    start = bv_offset + acc_offset
+    elem_size = dtype.itemsize * num_comp
+    stride = int(bv.get("byteStride") or elem_size)
+    if start < 0 or stride < elem_size:
+        raise ValueError("Invalid glTF bufferView byteOffset/byteStride.")
+
+    end = start + (count - 1) * stride + elem_size
+    if end > len(bin_data):
+        raise ValueError(f"Truncated glTF binary buffer: accessor needs {end} bytes, buffer has {len(bin_data)}.")
+
+    if stride == elem_size:
+        arr = np.frombuffer(bin_data, dtype=dtype, count=count * num_comp, offset=start).reshape((count, num_comp)).copy()
+    else:
+        raw_slice = np.frombuffer(bin_data, dtype=np.uint8, count=(count - 1) * stride + elem_size, offset=start)
+        strided = np.lib.stride_tricks.as_strided(raw_slice, shape=(count, elem_size), strides=(stride, 1))
+        arr = np.ascontiguousarray(strided).view(dtype=dtype).reshape((count, num_comp))
+
+    return arr, comp_type
+
+
+def _parse_glb_bytes(raw_bytes: bytes) -> tuple[np.ndarray, np.ndarray]:
+    """Parse a glTF 2.0 binary (.glb) file extracting POSITION and optional COLOR_0 accessors."""
+    if not raw_bytes or len(raw_bytes) < 20:
+        raise ValueError("GLB file is empty or too short.")
+
+    magic, version, total_length = struct.unpack_from("<4sII", raw_bytes, 0)
+    if magic != b"glTF":
+        raise ValueError("Invalid GLB magic header (expected 'glTF').")
+    if version != 2:
+        raise ValueError(f"Unsupported GLB version {version} (expected glTF 2.0).")
+    if total_length < 20 or total_length > len(raw_bytes):
+        raise ValueError(f"Invalid GLB length header ({total_length} vs actual {len(raw_bytes)} bytes).")
+
+    gltf_doc: Optional[dict[str, Any]] = None
+    bin_data: Optional[bytes] = None
+    offset = 12
+    while offset + 8 <= total_length:
+        chunk_len, chunk_type = struct.unpack_from("<II", raw_bytes, offset)
+        chunk_start = offset + 8
+        chunk_end = chunk_start + chunk_len
+        if chunk_end > total_length:
+            raise ValueError("Truncated GLB chunk.")
+        if chunk_type == 0x4E4F534A:  # JSON
+            gltf_doc = json.loads(raw_bytes[chunk_start:chunk_end].decode("utf-8"))
+        elif chunk_type == 0x004E4942:  # BIN
+            bin_data = raw_bytes[chunk_start:chunk_end]
+        offset = chunk_end
+
+    if not isinstance(gltf_doc, dict):
+        raise ValueError("GLB file is missing its JSON chunk.")
+
+    if bin_data is None:
+        buffers = gltf_doc.get("buffers") or []
+        if buffers and isinstance(buffers[0], dict):
+            uri = str(buffers[0].get("uri") or "")
+            if uri.startswith("data:") and ";base64," in uri:
+                bin_data = base64.b64decode(uri.split(";base64,", 1)[1])
+    if bin_data is None:
+        raise ValueError("GLB file is missing its binary buffer chunk.")
+
+    meshes = gltf_doc.get("meshes") or []
+    if not meshes:
+        raise ValueError("GLB file contains no meshes.")
+
+    # Resolve node hierarchy transforms so meshes with node TRS/matrices land in world space
+    nodes = gltf_doc.get("nodes") or []
+    mesh_instances: list[tuple[int, np.ndarray]] = []
+    if nodes:
+        child_set: set[int] = set()
+        for n in nodes:
+            for ch in n.get("children") or []:
+                child_set.add(int(ch))
+
+        scenes = gltf_doc.get("scenes") or []
+        scene_idx = int(gltf_doc.get("scene", 0)) if scenes else -1
+        if 0 <= scene_idx < len(scenes) and scenes[scene_idx].get("nodes"):
+            roots = [int(i) for i in scenes[scene_idx]["nodes"]]
+        else:
+            roots = [i for i in range(len(nodes)) if i not in child_set] or list(range(len(nodes)))
+
+        visited: set[int] = set()
+
+        def _walk_node(node_idx: int, parent_mat: np.ndarray) -> None:
+            if node_idx in visited or not (0 <= node_idx < len(nodes)):
+                return
+            visited.add(node_idx)
+            node = nodes[node_idx]
+            world_mat = parent_mat @ _gltf_node_local_matrix(node)
+            if "mesh" in node and node["mesh"] is not None:
+                mesh_instances.append((int(node["mesh"]), world_mat))
+            for ch in node.get("children") or []:
+                _walk_node(int(ch), world_mat)
+
+        identity = np.eye(4, dtype=np.float64)
+        for root_idx in roots:
+            _walk_node(root_idx, identity)
+
+    if not mesh_instances:
+        identity = np.eye(4, dtype=np.float64)
+        mesh_instances = [(i, identity) for i in range(len(meshes))]
+
+    pts_chunks: list[np.ndarray] = []
+    cols_chunks: list[np.ndarray] = []
+    total_verts = 0
+
+    for mesh_idx, world_mat in mesh_instances:
+        if not (0 <= mesh_idx < len(meshes)):
+            continue
+        mesh = meshes[mesh_idx]
+        is_identity = bool(np.allclose(world_mat, np.eye(4, dtype=np.float64)))
+        for prim in mesh.get("primitives") or []:
+            attrs = prim.get("attributes") or {}
+            if "POSITION" not in attrs:
+                continue
+            pos_arr, _ = _read_gltf_accessor(gltf_doc, bin_data, int(attrs["POSITION"]))
+            if pos_arr.shape[0] == 0 or pos_arr.shape[1] < 3:
+                continue
+            pts = pos_arr[:, :3].astype(np.float32)
+            total_verts += int(pts.shape[0])
+            if total_verts > _MAX_IMPORT_VERTICES:
+                raise ValueError(f"GLB vertex count exceeds maximum supported ({_MAX_IMPORT_VERTICES}).")
+
+            if not is_identity:
+                pts_h = pts.astype(np.float64)
+                pts = (pts_h @ world_mat[:3, :3].T + world_mat[:3, 3][None, :]).astype(np.float32)
+
+            if "COLOR_0" in attrs:
+                col_arr, col_comp = _read_gltf_accessor(gltf_doc, bin_data, int(attrs["COLOR_0"]))
+                if col_arr.shape[0] == pts.shape[0] and col_arr.shape[1] >= 3:
+                    rgb_raw = col_arr[:, :3]
+                    if col_comp == 5121:
+                        cols = np.clip(rgb_raw.astype(np.float32) / 255.0, 0.0, 1.0)
+                    elif col_comp == 5123:
+                        cols = np.clip(rgb_raw.astype(np.float32) / 65535.0, 0.0, 1.0)
+                    else:
+                        cols = _normalize_rgb_array(rgb_raw, is_integer_type=False)
+                else:
+                    cols = np.broadcast_to(_DEFAULT_POINT_COLOR, (pts.shape[0], 3)).copy()
+            else:
+                cols = np.broadcast_to(_DEFAULT_POINT_COLOR, (pts.shape[0], 3)).copy()
+
+            pts_chunks.append(pts)
+            cols_chunks.append(cols)
+
+    if not pts_chunks:
+        raise ValueError("GLB file contains no valid POSITION point/vertex attributes.")
+
+    return np.vstack(pts_chunks).astype(np.float32), np.vstack(cols_chunks).astype(np.float32)
+
+
 def _inflate_grid(grid: np.ndarray, radius_cells: int) -> np.ndarray:
     """Binary morphological dilation on a 2D uint8 occupancy grid (0=free, 1=obstacle)."""
     if radius_cells <= 0:
@@ -942,42 +1417,32 @@ class RoomScanner:
             "points_accumulated": points_accumulated,
         }
 
-    def finish_ingest_session(self, ingest_id: str) -> dict[str, Any]:
-        """Finalize an Android D435i ingest session: voxel downsample, RANSAC floor level, detect objects & save artifacts."""
-        sid = str(ingest_id or "").strip()
-        with self._ingest_lock:
-            session = self._ingest_sessions.pop(sid, None)
+    def _process_and_save_point_cloud(
+        self,
+        raw_pts: np.ndarray,
+        raw_cols: np.ndarray,
+        scan_name: str,
+        source: str,
+    ) -> dict[str, Any]:
+        """Pure-NumPy pipeline: filter finite points, voxel downsample, RANSAC floor level, occupancy, clustering & save."""
+        pts_in = np.asarray(raw_pts, dtype=np.float32).reshape(-1, 3)
+        cols_in = np.asarray(raw_cols, dtype=np.float32).reshape(-1, 3)
+        if cols_in.shape[0] != pts_in.shape[0]:
+            cols_in = np.broadcast_to(_DEFAULT_POINT_COLOR, (pts_in.shape[0], 3)).copy()
 
-        if session is None:
+        finite_mask = np.all(np.isfinite(pts_in), axis=1)
+        pts_in = pts_in[finite_mask]
+        cols_in = np.clip(np.nan_to_num(cols_in[finite_mask], nan=0.7, posinf=1.0, neginf=0.0), 0.0, 1.0)
+
+        if pts_in.shape[0] == 0:
             return {
                 "ok": False,
-                "code": "unknown_ingest_session",
-                "error": f"Unknown ingest session '{sid}'.",
-            }
-
-        frame_count = int(session.get("frame_count", 0))
-        pts_chunks: list[np.ndarray] = session.get("points_chunks", [])
-        cols_chunks: list[np.ndarray] = session.get("colors_chunks", [])
-        scan_name = str(session.get("scan_name") or "android_scan")
-
-        if frame_count == 0 or not pts_chunks:
-            return {
-                "ok": False,
-                "code": "empty_ingest_session",
-                "error": "No valid depth frames or points were accumulated in this ingest session.",
-            }
-
-        raw_pts = np.vstack(pts_chunks).astype(np.float32)
-        raw_cols = np.vstack(cols_chunks).astype(np.float32)
-        if raw_pts.shape[0] == 0:
-            return {
-                "ok": False,
-                "code": "empty_ingest_session",
-                "error": "No valid depth points were accumulated in this ingest session.",
+                "code": "empty_point_cloud",
+                "error": "No valid finite 3D points found in point cloud.",
             }
 
         # 1. Pure-NumPy voxel grid downsampling (~0.04m voxel size, capped at 22,000 points)
-        pts_ds, cols_ds = _voxel_downsample_numpy(raw_pts, raw_cols, voxel_size=0.04, max_points=22000)
+        pts_ds, cols_ds = _voxel_downsample_numpy(pts_in, cols_in, voxel_size=0.04, max_points=22000)
 
         # 2. Pure-NumPy RANSAC floor plane estimation & leveling so floor sits at floor_y = 0.0
         pts_leveled, floor_y = _ransac_level_floor_numpy(pts_ds, distance_threshold=0.045, num_iterations=250)
@@ -1150,7 +1615,7 @@ class RoomScanner:
             }
         )
 
-        # Ensure default avatar spawn sits on a walkable open cell near the scanner origin
+        # Ensure default avatar spawn sits on a walkable open cell near the room center
         ac0, ar0 = world_to_grid(0.0, 0.0, occupancy_grid)
         avatar_cell = find_nearest_free(ac0, ar0, occupancy_grid["grid"], max_radius=max(width, height))
         if avatar_cell is not None:
@@ -1165,10 +1630,10 @@ class RoomScanner:
         if (self.scans_dir / scan_id).exists():
             scan_id = f"{base_id}_{uuid.uuid4().hex[:4]}"
 
-        saved = self._save_scan_artifacts(
+        return self._save_scan_artifacts(
             scan_id=scan_id,
             name=scan_name,
-            source="android_d435i",
+            source=source,
             points=pts_leveled,
             colors=cols_ds,
             objects=objects,
@@ -1178,6 +1643,96 @@ class RoomScanner:
             floor_y=floor_y,
             max_web_points=22000,
         )
+
+    def import_point_cloud_file(
+        self,
+        filename: str,
+        raw_bytes: bytes,
+        scan_name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Import a downloaded/exported .ply (ASCII or binary) or .glb (glTF 2.0) room file."""
+        clean_filename = Path(str(filename or "").strip()).name
+        ext = Path(clean_filename).suffix.lower()
+        if ext not in (".ply", ".glb"):
+            return {
+                "ok": False,
+                "code": "unsupported_file_type",
+                "error": f"Unsupported file type '{ext or '(none)'}'. Only .ply and .glb files are supported.",
+            }
+
+        if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) == 0:
+            return {
+                "ok": False,
+                "code": "empty_file",
+                "error": "Uploaded file is empty.",
+            }
+
+        payload = bytes(raw_bytes)
+        try:
+            if ext == ".ply":
+                pts, cols = _parse_ply_bytes(payload)
+            else:
+                pts, cols = _parse_glb_bytes(payload)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "code": "invalid_file",
+                "error": f"Could not parse '{clean_filename}': {exc}",
+            }
+
+        resolved_name = str(scan_name or "").strip() or Path(clean_filename).stem or "uploaded_room"
+        result = self._process_and_save_point_cloud(
+            raw_pts=pts,
+            raw_cols=cols,
+            scan_name=resolved_name,
+            source="uploaded_file",
+        )
+        if result.get("ok"):
+            result["filename"] = clean_filename
+        return result
+
+    def finish_ingest_session(self, ingest_id: str) -> dict[str, Any]:
+        """Finalize an Android D435i ingest session: voxel downsample, RANSAC floor level, detect objects & save artifacts."""
+        sid = str(ingest_id or "").strip()
+        with self._ingest_lock:
+            session = self._ingest_sessions.pop(sid, None)
+
+        if session is None:
+            return {
+                "ok": False,
+                "code": "unknown_ingest_session",
+                "error": f"Unknown ingest session '{sid}'.",
+            }
+
+        frame_count = int(session.get("frame_count", 0))
+        pts_chunks: list[np.ndarray] = session.get("points_chunks", [])
+        cols_chunks: list[np.ndarray] = session.get("colors_chunks", [])
+        scan_name = str(session.get("scan_name") or "android_scan")
+
+        if frame_count == 0 or not pts_chunks:
+            return {
+                "ok": False,
+                "code": "empty_ingest_session",
+                "error": "No valid depth frames or points were accumulated in this ingest session.",
+            }
+
+        raw_pts = np.vstack(pts_chunks).astype(np.float32)
+        raw_cols = np.vstack(cols_chunks).astype(np.float32)
+        if raw_pts.shape[0] == 0:
+            return {
+                "ok": False,
+                "code": "empty_ingest_session",
+                "error": "No valid depth points were accumulated in this ingest session.",
+            }
+
+        saved = self._process_and_save_point_cloud(
+            raw_pts=raw_pts,
+            raw_cols=raw_cols,
+            scan_name=scan_name,
+            source="android_d435i",
+        )
+        if not saved.get("ok"):
+            return saved
         saved["frame_count"] = frame_count
         saved["ingest_id"] = sid
         return saved

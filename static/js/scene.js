@@ -1,4 +1,4 @@
-/* RoomTwin Agent — Three.js r128 3D Digital Twin, Embodied Avatar & Virtual Laptop */
+/* RoomTwin Agent — Three.js r128 3D Digital Twin + Automatic 2D Tactical Map Fallback */
 (function (global) {
   'use strict';
 
@@ -14,6 +14,18 @@
     talking: 0xf472b6
   };
 
+  function hexToCss(hex) {
+    return '#' + (Number(hex) & 0xffffff).toString(16).padStart(6, '0');
+  }
+
+  function hexToRgba(hex, alpha) {
+    const n = Number(hex) & 0xffffff;
+    const r = (n >> 16) & 255;
+    const g = (n >> 8) & 255;
+    const b = n & 255;
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
+  }
+
   function clamp(val, min, max) {
     return Math.max(min, Math.min(max, val));
   }
@@ -22,6 +34,35 @@
     let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
     if (diff < -Math.PI) diff += Math.PI * 2;
     return a + diff * t;
+  }
+
+  function makeVec3(x, y, z) {
+    if (typeof THREE !== 'undefined' && typeof THREE.Vector3 === 'function') {
+      return new THREE.Vector3(x || 0, y || 0, z || 0);
+    }
+    return {
+      x: Number(x) || 0,
+      y: Number(y) || 0,
+      z: Number(z) || 0,
+      set: function (nx, ny, nz) {
+        this.x = nx;
+        this.y = ny;
+        this.z = nz;
+        return this;
+      },
+      copy: function (v) {
+        this.x = v.x;
+        this.y = v.y;
+        this.z = v.z;
+        return this;
+      },
+      clone: function () {
+        return makeVec3(this.x, this.y, this.z);
+      },
+      distanceTo: function (v) {
+        return Math.hypot(this.x - v.x, this.y - v.y, this.z - v.z);
+      }
+    };
   }
 
   function disposeObject3D(root) {
@@ -60,6 +101,21 @@
     return lines;
   }
 
+  function drawRoundedRect(ctx, x, y, w, h, r) {
+    const radius = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + radius, y);
+    ctx.lineTo(x + w - radius, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+    ctx.lineTo(x + w, y + h - radius);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+    ctx.lineTo(x + radius, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+    ctx.lineTo(x, y + radius);
+    ctx.quadraticCurveTo(x, y, x + radius, y);
+    ctx.closePath();
+  }
+
   class RoomTwinScene {
     constructor(canvas, options) {
       this.canvas = canvas;
@@ -69,6 +125,8 @@
       this.onAvatarPoseChange = this.options.onAvatarPoseChange || function () {};
       this.onObjectClick = this.options.onObjectClick || function () {};
 
+      this.webglAvailable = false;
+      this._contextLost = false;
       this.floorY = 0;
       this.agentState = 'idle';
       this.mouthAmplitude = 0;
@@ -88,8 +146,8 @@
       };
 
       // Avatar kinematic state
-      this._avatarPos = new THREE.Vector3(0, 0, 1.35);
-      this._avatarTargetPos = new THREE.Vector3(0, 0, 1.35);
+      this._avatarPos = makeVec3(0, 0, 1.35);
+      this._avatarTargetPos = makeVec3(0, 0, 1.35);
       this._avatarYaw = Math.PI;
       this._avatarTargetYaw = Math.PI;
       this._walkQueue = [];
@@ -115,10 +173,10 @@
       this._pathCurve = null;
       this._pathGoalRing = null;
 
-      // Custom OrbitControls state
+      // Custom OrbitControls state (3D mode)
       this._orbit = {
-        target: new THREE.Vector3(0, 0.85, 0),
-        desiredTarget: new THREE.Vector3(0, 0.85, 0),
+        target: makeVec3(0, 0.85, 0),
+        desiredTarget: makeVec3(0, 0.85, 0),
         theta: 0.62,
         desiredTheta: 0.62,
         phi: 1.05,
@@ -134,83 +192,210 @@
         pinchDist: 0
       };
 
-      this._raycaster = new THREE.Raycaster();
-      this._pointerNDC = new THREE.Vector2();
-      this._floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      // 2D Tactical Map fallback state
+      this._ctx2d = null;
+      this._width2D = 800;
+      this._height2D = 600;
+      this._dpr2D = 1;
+      this._points2D = null;
+      this._objects2D = [];
+      this._occ2D = null;
+      this._path2D = [];
+      this._highlightPos2D = null;
+      this._hoverWorld2D = null;
+      this._view2D = {
+        centerX: 0,
+        centerZ: 0,
+        targetCenterX: 0,
+        targetCenterZ: 0,
+        zoom: 85,
+        targetZoom: 85,
+        dragging: false,
+        lastX: 0,
+        lastY: 0,
+        downX: 0,
+        downY: 0,
+        pointers: new Map(),
+        pinchStartDist: 0,
+        pinchStartZoom: 85
+      };
 
-      this._clock = new THREE.Clock();
       this._elapsed = 0;
       this._rafId = null;
+      this._onResize = null;
+      this._onContextLost = null;
+      this._onContextRestored = null;
 
-      this._initThree();
-      this._buildEnvironment();
-      this._buildAvatar();
-      this._buildVirtualLaptop();
-      this._buildPlacementGhost();
-      this._bindControls();
-      this._startLoop();
+      const webglReady = this._initThree();
+      if (webglReady) {
+        this.webglAvailable = true;
+        this._raycaster = new THREE.Raycaster();
+        this._pointerNDC = new THREE.Vector2();
+        this._floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+        this._clock = new THREE.Clock();
+
+        this._buildEnvironment();
+        this._buildAvatar();
+        this._buildVirtualLaptop();
+        this._buildPlacementGhost();
+        this._bindControls();
+        this._startLoop();
+      } else {
+        this.webglAvailable = false;
+        this._initFallback2D();
+      }
     }
 
     _initThree() {
-      const w = this.canvas.clientWidth || window.innerWidth;
-      const h = this.canvas.clientHeight || window.innerHeight;
+      if (typeof THREE === 'undefined' || !this.canvas) {
+        return false;
+      }
 
-      this.renderer = new THREE.WebGLRenderer({
-        canvas: this.canvas,
-        antialias: true,
-        powerPreference: 'high-performance'
-      });
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-      this.renderer.setSize(w, h, false);
-      this.renderer.outputEncoding = THREE.sRGBEncoding;
-      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.15;
+      const w = this.canvas.clientWidth || window.innerWidth || 800;
+      const h = this.canvas.clientHeight || window.innerHeight || 600;
 
-      this.scene = new THREE.Scene();
-      this.scene.background = new THREE.Color(0x040814);
-      this.scene.fog = new THREE.FogExp2(0x040814, 0.036);
+      let renderer = null;
 
-      this.camera = new THREE.PerspectiveCamera(50, w / Math.max(1, h), 0.05, 80);
+      // Attempt (a): standard antialiased context with default power preference
+      try {
+        renderer = new THREE.WebGLRenderer({
+          canvas: this.canvas,
+          antialias: true,
+          powerPreference: 'default'
+        });
+        if (!renderer || typeof renderer.getContext !== 'function' || !renderer.getContext()) {
+          renderer = null;
+        }
+      } catch (_errA) {
+        renderer = null;
+      }
 
-      // Lighting
-      const hemi = new THREE.HemisphereLight(0x88d8ff, 0x0b1224, 0.95);
-      this.scene.add(hemi);
+      // Attempt (b): low-overhead WebGL without antialias/alpha and allowing software/caveat GPUs
+      if (!renderer) {
+        try {
+          renderer = new THREE.WebGLRenderer({
+            canvas: this.canvas,
+            antialias: false,
+            alpha: false,
+            failIfMajorPerformanceCaveat: false
+          });
+          if (!renderer || typeof renderer.getContext !== 'function' || !renderer.getContext()) {
+            renderer = null;
+          }
+        } catch (_errB) {
+          renderer = null;
+        }
+      }
 
-      const dir = new THREE.DirectionalLight(0xeef8ff, 0.85);
-      dir.position.set(4.5, 8.0, 5.0);
-      this.scene.add(dir);
+      // Attempt (c): explicit webgl2 / webgl / experimental-webgl context lookup
+      if (!renderer) {
+        try {
+          const gl =
+            this.canvas.getContext('webgl2', { antialias: false }) ||
+            this.canvas.getContext('webgl', { antialias: false }) ||
+            this.canvas.getContext('experimental-webgl');
+          if (gl) {
+            renderer = new THREE.WebGLRenderer({
+              canvas: this.canvas,
+              context: gl
+            });
+            if (!renderer || typeof renderer.getContext !== 'function' || !renderer.getContext()) {
+              renderer = null;
+            }
+          }
+        } catch (_errC) {
+          renderer = null;
+        }
+      }
 
-      const cyanRim = new THREE.PointLight(0x00f0ff, 1.0, 14);
-      cyanRim.position.set(-3.5, 2.8, 3.0);
-      this.scene.add(cyanRim);
+      if (!renderer) {
+        return false;
+      }
 
-      const violetRim = new THREE.PointLight(0x8b5cf6, 0.85, 14);
-      violetRim.position.set(3.5, 2.4, -3.2);
-      this.scene.add(violetRim);
+      try {
+        this.renderer = renderer;
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        this.renderer.setSize(w, h, false);
+        if (typeof THREE.sRGBEncoding !== 'undefined') {
+          this.renderer.outputEncoding = THREE.sRGBEncoding;
+        }
+        if (typeof THREE.ACESFilmicToneMapping !== 'undefined') {
+          this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          this.renderer.toneMappingExposure = 1.15;
+        }
 
-      // Dynamic groups
-      this.pointCloudGroup = new THREE.Group();
-      this.objectsGroup = new THREE.Group();
-      this.gridOverlayGroup = new THREE.Group();
-      this.gridOverlayGroup.visible = false;
-      this.pathGroup = new THREE.Group();
-      this.highlightRingGroup = new THREE.Group();
+        // Handle WebGL context loss gracefully without crashing
+        this._onContextLost = (e) => {
+          if (e && typeof e.preventDefault === 'function') {
+            e.preventDefault();
+          }
+          this._contextLost = true;
+        };
+        this._onContextRestored = () => {
+          this._contextLost = false;
+        };
+        this.canvas.addEventListener('webglcontextlost', this._onContextLost, false);
+        this.canvas.addEventListener('webglcontextrestored', this._onContextRestored, false);
 
-      this.scene.add(this.pointCloudGroup);
-      this.scene.add(this.objectsGroup);
-      this.scene.add(this.gridOverlayGroup);
-      this.scene.add(this.pathGroup);
-      this.scene.add(this.highlightRingGroup);
+        this.scene = new THREE.Scene();
+        this.scene.background = new THREE.Color(0x040814);
+        this.scene.fog = new THREE.FogExp2(0x040814, 0.036);
 
-      this._onResize = () => {
-        const nw = this.canvas.clientWidth || window.innerWidth;
-        const nh = this.canvas.clientHeight || window.innerHeight;
-        this.camera.aspect = nw / Math.max(1, nh);
-        this.camera.updateProjectionMatrix();
-        this.renderer.setSize(nw, nh, false);
-      };
-      window.addEventListener('resize', this._onResize);
+        this.camera = new THREE.PerspectiveCamera(50, w / Math.max(1, h), 0.05, 80);
+
+        // Lighting
+        const hemi = new THREE.HemisphereLight(0x88d8ff, 0x0b1224, 0.95);
+        this.scene.add(hemi);
+
+        const dir = new THREE.DirectionalLight(0xeef8ff, 0.85);
+        dir.position.set(4.5, 8.0, 5.0);
+        this.scene.add(dir);
+
+        const cyanRim = new THREE.PointLight(0x00f0ff, 1.0, 14);
+        cyanRim.position.set(-3.5, 2.8, 3.0);
+        this.scene.add(cyanRim);
+
+        const violetRim = new THREE.PointLight(0x8b5cf6, 0.85, 14);
+        violetRim.position.set(3.5, 2.4, -3.2);
+        this.scene.add(violetRim);
+
+        // Dynamic groups
+        this.pointCloudGroup = new THREE.Group();
+        this.objectsGroup = new THREE.Group();
+        this.gridOverlayGroup = new THREE.Group();
+        this.gridOverlayGroup.visible = false;
+        this.pathGroup = new THREE.Group();
+        this.highlightRingGroup = new THREE.Group();
+
+        this.scene.add(this.pointCloudGroup);
+        this.scene.add(this.objectsGroup);
+        this.scene.add(this.gridOverlayGroup);
+        this.scene.add(this.pathGroup);
+        this.scene.add(this.highlightRingGroup);
+
+        this._onResize = () => {
+          if (!this.renderer || !this.camera) return;
+          const nw = this.canvas.clientWidth || window.innerWidth || 800;
+          const nh = this.canvas.clientHeight || window.innerHeight || 600;
+          this.camera.aspect = nw / Math.max(1, nh);
+          this.camera.updateProjectionMatrix();
+          this.renderer.setSize(nw, nh, false);
+        };
+        window.addEventListener('resize', this._onResize);
+
+        return true;
+      } catch (_errSetup) {
+        try {
+          if (this.renderer && typeof this.renderer.dispose === 'function') {
+            this.renderer.dispose();
+          }
+        } catch (_ignore) {}
+        this.renderer = null;
+        return false;
+      }
     }
+
+    // ---- 3D WebGL Scene Builders ----
 
     _buildEnvironment() {
       // Subtle sci-fi base floor plane
@@ -501,7 +686,7 @@
       base.position.y = 0.009;
       laptopGroup.add(base);
 
-      // Glowing cyan/ROG perimeter trim on base
+      // Glowing cyan perimeter trim on base
       const baseEdges = new THREE.LineSegments(
         new THREE.EdgesGeometry(new THREE.BoxGeometry(0.384, 0.02, 0.264)),
         new THREE.LineBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.7 })
@@ -516,7 +701,6 @@
       const kbCtx = kbCanvas.getContext('2d');
       kbCtx.fillStyle = '#0c1426';
       kbCtx.fillRect(0, 0, 512, 320);
-      // Keys grid
       for (let r = 0; r < 5; r++) {
         for (let c = 0; c < 13; c++) {
           kbCtx.fillStyle = '#182744';
@@ -526,7 +710,6 @@
           kbCtx.strokeRect(28 + c * 35, 24 + r * 36, 30, 28);
         }
       }
-      // Trackpad
       kbCtx.fillStyle = '#121f38';
       kbCtx.fillRect(190, 218, 132, 78);
       kbCtx.strokeStyle = 'rgba(139, 92, 246, 0.65)';
@@ -547,9 +730,6 @@
       laptopGroup.add(lidPivot);
       this._laptopLidPivot = lidPivot;
 
-      // Lid outer shell (hinged at bottom edge y=0, extends to y=+0.24 when upright)
-      // At lidPivot.rotation.x = Math.PI/2, lid lies flat closed over keyboard (+Z).
-      // At lidPivot.rotation.x = -0.22 (~103-108 deg open from closed), lid leans slightly back!
       const lidShell = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.24, 0.011), chassisMat);
       lidShell.position.set(0, 0.12, 0);
       lidPivot.add(lidShell);
@@ -587,7 +767,7 @@
       labelSprite.scale.set(0.7, 0.175, 1);
       laptopGroup.add(labelSprite);
 
-      // Start closed (Math.PI / 2 folds lid flat over +Z base)
+      // Start closed
       lidPivot.rotation.x = Math.PI / 2;
 
       this.laptopGroup = laptopGroup;
@@ -639,18 +819,7 @@
       ctx.strokeStyle = borderHex || '#00f0ff';
       ctx.lineWidth = 4;
 
-      const x = 14, y = 18, w = 484, h = 92, r = 18;
-      ctx.beginPath();
-      ctx.moveTo(x + r, y);
-      ctx.lineTo(x + w - r, y);
-      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-      ctx.lineTo(x + w, y + h - r);
-      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-      ctx.lineTo(x + r, y + h);
-      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-      ctx.lineTo(x, y + r);
-      ctx.quadraticCurveTo(x, y, x + r, y);
-      ctx.closePath();
+      drawRoundedRect(ctx, 14, 18, 484, 92, 18);
       ctx.fill();
       ctx.stroke();
 
@@ -674,19 +843,18 @@
     }
 
     _renderLaptopCanvas(data) {
+      if (!this._laptopCanvas || !this._laptopTexture) return;
       const canvas = this._laptopCanvas;
       const ctx = canvas.getContext('2d');
       const W = canvas.width;
       const H = canvas.height;
 
-      // Dark holographic OS background
       const grad = ctx.createLinearGradient(0, 0, W, H);
       grad.addColorStop(0, '#050c1e');
       grad.addColorStop(1, '#0b1836');
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, W, H);
 
-      // Top browser bar
       ctx.fillStyle = '#0c1a38';
       ctx.fillRect(0, 0, W, 72);
       ctx.strokeStyle = '#00f0ff';
@@ -696,7 +864,6 @@
       ctx.lineTo(W, 72);
       ctx.stroke();
 
-      // Window status dots
       ['#ff3b6b', '#ffb020', '#10b981'].forEach((col, idx) => {
         ctx.fillStyle = col;
         ctx.beginPath();
@@ -704,7 +871,6 @@
         ctx.fill();
       });
 
-      // Address bar pill
       ctx.fillStyle = '#050b18';
       ctx.fillRect(130, 16, W - 160, 40);
       ctx.strokeStyle = 'rgba(0, 240, 255, 0.5)';
@@ -731,7 +897,6 @@
         ctx.font = '24px monospace';
         ctx.fillText('> Waiting for search query or webpage URL...', 64, 315);
 
-        // Decorative holographic grid lines
         ctx.strokeStyle = 'rgba(0, 240, 255, 0.12)';
         ctx.lineWidth = 1;
         for (let gx = 60; gx < W; gx += 60) {
@@ -797,7 +962,6 @@
         }
       }
 
-      // Subtle scanlines
       ctx.fillStyle = 'rgba(0, 240, 255, 0.025)';
       for (let sy = 0; sy < H; sy += 6) {
         ctx.fillRect(0, sy, W, 2);
@@ -888,7 +1052,6 @@
       this._pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       this._raycaster.setFromCamera(this._pointerNDC, this.camera);
 
-      // Prefer top surfaces of detected furniture (desk/table/etc.)
       if (this._objectHitMeshes.length > 0) {
         const hits = this._raycaster.intersectObjects(this._objectHitMeshes, false);
         if (hits.length > 0) {
@@ -906,7 +1069,6 @@
         }
       }
 
-      // Fallback to room floor plane
       const floorHit = new THREE.Vector3();
       if (this._raycaster.ray.intersectPlane(this._floorPlane, floorHit)) {
         return {
@@ -929,7 +1091,6 @@
       }
       this._placementGhost.visible = true;
       this._placementGhost.position.set(hit.position[0], hit.position[1], hit.position[2]);
-      // Face toward room center
       const yaw = Math.atan2(this._roomBounds.centerX - hit.position[0], this._roomBounds.centerZ - hit.position[2]);
       this._placementGhost.rotation.y = yaw;
     }
@@ -961,329 +1122,689 @@
       }
     }
 
-    // ---- Public Scene API ----
+    // ---- 2D HTML5 Canvas Top-Down Tactical Map Fallback ----
 
-    setPlacementMode(enabled) {
-      this.placementMode = Boolean(enabled);
-      this._placementGhost.visible = false;
-      document.body.classList.toggle('placing-laptop', this.placementMode);
-    }
-
-    setGridOverlayVisible(visible) {
-      this.gridVisible = Boolean(visible);
-      this.gridOverlayGroup.visible = this.gridVisible;
-    }
-
-    setCameraMode(mode) {
-      const valid = ['free', 'follow', 'overview', 'laptop'];
-      if (valid.indexOf(mode) === -1) return;
-      this.cameraMode = mode;
-      this.onCameraModeChange(mode);
-
-      if (mode === 'overview') {
-        const b = this._roomBounds;
-        const span = Math.max(b.maxX - b.minX, b.maxZ - b.minZ, 4.5);
-        this._orbit.desiredTarget.set(b.centerX, this.floorY + 0.4, b.centerZ);
-        this._orbit.desiredTheta = 0.65;
-        this._orbit.desiredPhi = 0.68;
-        this._orbit.desiredRadius = clamp(span * 1.18, 5.2, 12.0);
-      } else if (mode === 'laptop') {
-        this._aimCameraAtLaptop();
-      }
-    }
-
-    _aimCameraAtLaptop() {
-      const lp = this.laptopGroup.position;
-      const yaw = this.laptopGroup.rotation.y;
-      // Screen faces local +Z of laptopGroup -> world normal is (sin(yaw), 0, cos(yaw))
-      this._orbit.desiredTarget.set(lp.x, lp.y + 0.14, lp.z);
-      this._orbit.desiredTheta = yaw;
-      this._orbit.desiredPhi = 1.32;
-      this._orbit.desiredRadius = 0.66;
-    }
-
-    setAgentState(state) {
-      const norm = String(state || 'idle').toLowerCase();
-      this.agentState = norm;
-      const hex = STATE_COLORS[norm] || 0x00f0ff;
-      if (this._avatarAccentMat) this._avatarAccentMat.color.setHex(hex);
-      if (this._avatarGroundRing) this._avatarGroundRing.material.color.setHex(hex);
-      if (this._avatarLight) this._avatarLight.color.setHex(hex);
-
-      if (norm === 'opening_laptop' || norm === 'typing' || norm === 'browsing') {
-        this._laptopOpenTarget = 1;
-      }
-      if (norm !== 'inspecting') {
-        this._inspectBeam.visible = false;
-      }
-    }
-
-    setMouthAmplitude(amp) {
-      this.mouthAmplitude = clamp(Number(amp) || 0, 0, 1);
-    }
-
-    setAvatarPose(position, yaw, instant) {
-      if (!Array.isArray(position) || position.length < 3) return;
-      const x = Number(position[0]) || 0;
-      const y = Number(position[1]);
-      const z = Number(position[2]) || 0;
-      const resolvedY = Number.isFinite(y) ? y : this.floorY;
-
-      this._avatarTargetPos.set(x, resolvedY, z);
-      if (typeof yaw === 'number' && Number.isFinite(yaw)) {
-        this._avatarTargetYaw = yaw;
-      }
-      if (instant) {
-        this._walkQueue = [];
-        this._isMovingAlongPath = false;
-        this._avatarPos.copy(this._avatarTargetPos);
-        this._avatarYaw = this._avatarTargetYaw;
-        this.avatarGroup.position.copy(this._avatarPos);
-        this.avatarGroup.rotation.y = this._avatarYaw;
-      } else if (!this._isMovingAlongPath) {
-        // Gentle glide to target pose if not currently following a multi-waypoint A* path
-        const dist = this._avatarPos.distanceTo(this._avatarTargetPos);
-        if (dist > 0.08) {
-          this._walkQueue = [this._avatarTargetPos.clone()];
-          this._isMovingAlongPath = true;
+    _initFallback2D() {
+      let ctx = null;
+      if (this.canvas) {
+        try {
+          ctx = this.canvas.getContext('2d');
+        } catch (_e) {
+          ctx = null;
+        }
+        // If a prior failed WebGL init locked the canvas element, replace with a clean clone
+        if (!ctx && this.canvas.parentNode) {
+          const fresh = document.createElement('canvas');
+          fresh.id = this.canvas.id;
+          fresh.className = this.canvas.className;
+          this.canvas.parentNode.replaceChild(fresh, this.canvas);
+          this.canvas = fresh;
+          try {
+            ctx = this.canvas.getContext('2d');
+          } catch (_e2) {
+            ctx = null;
+          }
         }
       }
+
+      this._ctx2d = ctx;
+      if (!this._ctx2d) {
+        return;
+      }
+
+      this._resize2D();
+      this._onResize = () => this._resize2D();
+      window.addEventListener('resize', this._onResize);
+
+      this._fitView2D(true);
+      this._bindControls2D();
+      this._startLoop2D();
     }
 
-    walkAlongPath(waypoints, finalYaw) {
-      if (!Array.isArray(waypoints) || waypoints.length === 0) return;
-      const pts = waypoints
-        .filter((p) => Array.isArray(p) && p.length >= 2)
-        .map((p) => new THREE.Vector3(
-          Number(p[0]) || 0,
-          p.length >= 3 && Number.isFinite(Number(p[1])) ? Number(p[1]) : this.floorY,
-          Number(p.length >= 3 ? p[2] : p[1]) || 0
-        ));
-
-      if (pts.length === 0) return;
-
-      this.setPlannedPath(pts);
-
-      // Start walking from second waypoint if first is very close to current pos
-      if (pts.length > 1 && pts[0].distanceTo(this._avatarPos) < 0.2) {
-        this._walkQueue = pts.slice(1);
-      } else {
-        this._walkQueue = pts.slice();
-      }
-      this._isMovingAlongPath = this._walkQueue.length > 0;
-      if (typeof finalYaw === 'number' && Number.isFinite(finalYaw)) {
-        this._avatarTargetYaw = finalYaw;
-      }
+    _resize2D() {
+      if (!this.canvas || !this._ctx2d) return;
+      const w = this.canvas.clientWidth || window.innerWidth || 800;
+      const h = this.canvas.clientHeight || window.innerHeight || 600;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      this._width2D = w;
+      this._height2D = h;
+      this._dpr2D = dpr;
+      this.canvas.width = Math.max(1, Math.round(w * dpr));
+      this.canvas.height = Math.max(1, Math.round(h * dpr));
+      this._ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
 
-    setPlannedPath(waypoints) {
-      while (this.pathGroup.children.length > 0) {
-        const child = this.pathGroup.children[0];
-        this.pathGroup.remove(child);
-        disposeObject3D(child);
-      }
-      this._pathPulseBeads = [];
-      this._pathCurve = null;
-      this._pathGoalRing = null;
-
-      if (!Array.isArray(waypoints) || waypoints.length < 2) return;
-
-      const vectors = waypoints.map((p) => {
-        if (p instanceof THREE.Vector3) {
-          return new THREE.Vector3(p.x, this.floorY + 0.045, p.z);
-        }
-        return new THREE.Vector3(
-          Number(p[0]) || 0,
-          this.floorY + 0.045,
-          Number(p.length >= 3 ? p[2] : p[1]) || 0
-        );
-      });
-
-      // Deduplicate near-identical consecutive points
-      const clean = [vectors[0]];
-      for (let i = 1; i < vectors.length; i++) {
-        if (vectors[i].distanceTo(clean[clean.length - 1]) > 0.03) {
-          clean.push(vectors[i]);
-        }
-      }
-      if (clean.length < 2) return;
-
-      const curve = new THREE.CatmullRomCurve3(clean, false, 'centripetal', 0.25);
-      this._pathCurve = curve;
-
-      const tubeGeo = new THREE.TubeGeometry(curve, Math.max(24, clean.length * 10), 0.024, 8, false);
-      const tubeMat = new THREE.MeshBasicMaterial({
-        color: 0x00f0ff,
-        transparent: true,
-        opacity: 0.85
-      });
-      this.pathGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
-
-      // Glowing outer halo line
-      const linePts = curve.getPoints(Math.max(32, clean.length * 12));
-      const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
-      const lineMat = new THREE.LineBasicMaterial({ color: 0xa5f3fc, transparent: true, opacity: 0.95 });
-      this.pathGroup.add(new THREE.Line(lineGeo, lineMat));
-
-      // Animated energy beads traveling along the A* path
-      const beadGeo = new THREE.SphereGeometry(0.042, 10, 8);
-      const beadMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-      for (let i = 0; i < 5; i++) {
-        const bead = new THREE.Mesh(beadGeo, beadMat);
-        bead.userData.phase = i / 5;
-        this.pathGroup.add(bead);
-        this._pathPulseBeads.push(bead);
-      }
-
-      // Goal marker ring
-      const goal = clean[clean.length - 1];
-      const goalRing = new THREE.Mesh(
-        new THREE.TorusGeometry(0.24, 0.018, 10, 32),
-        new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.88 })
-      );
-      goalRing.rotation.x = Math.PI / 2;
-      goalRing.position.set(goal.x, this.floorY + 0.025, goal.z);
-      this.pathGroup.add(goalRing);
-      this._pathGoalRing = goalRing;
-    }
-
-    setLaptopPose(position, yaw) {
-      if (!Array.isArray(position) || position.length < 3) return;
-      this._laptopPose = {
-        position: [Number(position[0]) || 0, Number(position[1]) || 0, Number(position[2]) || 0],
-        yaw: typeof yaw === 'number' && Number.isFinite(yaw) ? yaw : this._laptopPose.yaw
+    _worldToScreen2D(wx, wz) {
+      const v = this._view2D;
+      return {
+        x: this._width2D * 0.5 + (wx - v.centerX) * v.zoom,
+        y: this._height2D * 0.5 + (wz - v.centerZ) * v.zoom
       };
-      this.laptopGroup.position.set(
-        this._laptopPose.position[0],
-        this._laptopPose.position[1],
-        this._laptopPose.position[2]
-      );
-      this.laptopGroup.rotation.y = this._laptopPose.yaw;
-      if (this.cameraMode === 'laptop') {
-        this._aimCameraAtLaptop();
+    }
+
+    _screenToWorld2D(clientX, clientY) {
+      const v = this._view2D;
+      const rect = this.canvas.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      return {
+        x: v.centerX + (sx - this._width2D * 0.5) / Math.max(1, v.zoom),
+        z: v.centerZ + (sy - this._height2D * 0.5) / Math.max(1, v.zoom)
+      };
+    }
+
+    _fitView2D(instant) {
+      const b = this._roomBounds;
+      const spanX = Math.max(2.6, (b.maxX - b.minX) + 1.4);
+      const spanZ = Math.max(2.6, (b.maxZ - b.minZ) + 1.4);
+      const availW = Math.max(220, this._width2D * 0.78);
+      const availH = Math.max(200, this._height2D * 0.64);
+      const zoom = clamp(Math.min(availW / spanX, availH / spanZ), 22, 220);
+
+      const v = this._view2D;
+      v.targetCenterX = b.centerX;
+      v.targetCenterZ = b.centerZ;
+      v.targetZoom = zoom;
+      if (instant) {
+        v.centerX = b.centerX;
+        v.centerZ = b.centerZ;
+        v.zoom = zoom;
       }
     }
 
-    openLaptop(open) {
-      this._laptopOpenTarget = open === false ? 0 : 1;
+    _pickObject2D(wx, wz, includeLaptop) {
+      for (let i = this._objects2D.length - 1; i >= 0; i--) {
+        const o = this._objects2D[i];
+        if (!includeLaptop && o.isLaptop) continue;
+        const halfW = Math.max(0.18, o.w * 0.5);
+        const halfD = Math.max(0.18, o.d * 0.5);
+        if (Math.abs(wx - o.cx) <= halfW && Math.abs(wz - o.cz) <= halfD) {
+          return o;
+        }
+      }
+      return null;
     }
 
-    updateLaptopScreen(payload) {
-      this._laptopScreenData = payload || null;
-      this._laptopOpenTarget = 1;
-      this._renderLaptopCanvas(payload);
+    _resolvePlacement2D(clientX, clientY) {
+      const world = this._screenToWorld2D(clientX, clientY);
+      const wx = clamp(world.x, -10, 10);
+      const wz = clamp(world.z, -10, 10);
+      const hitObj = this._pickObject2D(wx, wz, false);
+      if (hitObj) {
+        return {
+          position: [
+            Number(wx.toFixed(3)),
+            Number(hitObj.topY.toFixed(3)),
+            Number(wz.toFixed(3))
+          ],
+          placed_on: hitObj.name || 'surface'
+        };
+      }
+      return {
+        position: [
+          Number(wx.toFixed(3)),
+          Number(this.floorY.toFixed(3)),
+          Number(wz.toFixed(3))
+        ],
+        placed_on: 'floor'
+      };
     }
 
-    highlightObject(idOrName, info) {
-      // Reset previous highlight
-      this._objectEntries.forEach((entry) => {
-        entry.lineMat.color.setHex(entry.defaultColor);
-        entry.lineMat.opacity = 0.72;
-        entry.fillMat.opacity = 0.05;
-      });
+    _bindControls2D() {
+      const dom = this.canvas;
+      if (!dom) return;
 
-      const key = String(idOrName || '').toLowerCase();
-      let matched = null;
-      this._objectEntries.forEach((entry) => {
-        if (
-          entry.idLower === key ||
-          entry.nameLower === key ||
-          entry.labelLower === key ||
-          (key && entry.nameLower.includes(key))
-        ) {
-          matched = entry;
+      dom.addEventListener('contextmenu', (e) => e.preventDefault());
+
+      dom.addEventListener('pointerdown', (e) => {
+        const v = this._view2D;
+        if (this.placementMode && e.button === 0) {
+          const hit = this._resolvePlacement2D(e.clientX, e.clientY);
+          const yaw = Number(
+            Math.atan2(this._roomBounds.centerX - hit.position[0], this._roomBounds.centerZ - hit.position[2]).toFixed(3)
+          );
+          this.setLaptopPose(hit.position, yaw);
+          this.setPlacementMode(false);
+          this.onPlaceLaptop({
+            position: hit.position,
+            yaw: yaw,
+            placed_on: hit.placed_on
+          });
+          return;
+        }
+
+        v.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+        if (v.pointers.size === 2) {
+          const pts = Array.from(v.pointers.values());
+          v.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          v.pinchStartZoom = v.targetZoom;
+          v.dragging = false;
+        } else if (v.pointers.size === 1) {
+          v.dragging = true;
+          v.lastX = e.clientX;
+          v.lastY = e.clientY;
+          v.downX = e.clientX;
+          v.downY = e.clientY;
+        }
+
+        if (dom.setPointerCapture) {
+          try { dom.setPointerCapture(e.pointerId); } catch (_e) {}
         }
       });
 
-      if (matched) {
-        this._highlightedId = matched.idLower;
-        matched.lineMat.color.setHex(0xffb020);
-        matched.lineMat.opacity = 1.0;
-        matched.fillMat.opacity = 0.16;
+      dom.addEventListener('pointermove', (e) => {
+        const v = this._view2D;
 
-        this._highlightRing.visible = true;
-        this._highlightRing.position.set(matched.center.x, this.floorY + 0.025, matched.center.z);
-        const radius = Math.max(0.45, Math.max(matched.size.x, matched.size.z) * 0.65);
-        this._highlightRing.scale.set(radius / 0.55, radius / 0.55, 1);
-        this._inspectTargetPos = matched.center.clone();
-      } else if (info && Array.isArray(info.position) && info.position.length >= 3) {
-        this._highlightRing.visible = true;
-        this._highlightRing.position.set(info.position[0], this.floorY + 0.025, info.position[2]);
-        this._highlightRing.scale.set(1, 1, 1);
-        this._inspectTargetPos = new THREE.Vector3(info.position[0], info.position[1], info.position[2]);
-      }
-    }
-
-    loadScene(sceneData) {
-      if (!sceneData) return;
-
-      // Clear previous point cloud, boxes, occupancy grid, and any planned A* path
-      [this.pointCloudGroup, this.objectsGroup, this.gridOverlayGroup].forEach((grp) => {
-        while (grp.children.length > 0) {
-          const child = grp.children[0];
-          grp.remove(child);
-          disposeObject3D(child);
+        if (this.placementMode) {
+          const hit = this._resolvePlacement2D(e.clientX, e.clientY);
+          this._hoverWorld2D = {
+            x: hit.position[0],
+            z: hit.position[2],
+            topY: hit.position[1],
+            placed_on: hit.placed_on
+          };
+          return;
         }
+
+        if (v.pointers.has(e.pointerId)) {
+          v.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        }
+
+        if (v.pointers.size === 2 && v.pinchStartDist > 4) {
+          const pts = Array.from(v.pointers.values());
+          const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+          const scale = curDist / v.pinchStartDist;
+          if (this.cameraMode !== 'free') {
+            this.cameraMode = 'free';
+            this.onCameraModeChange('free');
+          }
+          v.targetZoom = clamp(v.pinchStartZoom * scale, 18, 360);
+          return;
+        }
+
+        if (!v.dragging) return;
+        const dx = e.clientX - v.lastX;
+        const dy = e.clientY - v.lastY;
+        v.lastX = e.clientX;
+        v.lastY = e.clientY;
+
+        if (Math.abs(dx) + Math.abs(dy) > 0 && this.cameraMode !== 'free') {
+          this.cameraMode = 'free';
+          this.onCameraModeChange('free');
+        }
+
+        v.targetCenterX -= dx / Math.max(1, v.zoom);
+        v.targetCenterZ -= dy / Math.max(1, v.zoom);
       });
-      this.setPlannedPath([]);
-      this._objectEntries.clear();
-      this._objectHitMeshes = [];
-      this._highlightedId = null;
-      this._inspectTargetPos = null;
-      this._highlightRing.visible = false;
 
-      // Determine floor Y
-      const occ = sceneData.occupancy_grid || sceneData.occupancy || null;
-      this.floorY = typeof sceneData.floor_y === 'number'
-        ? sceneData.floor_y
-        : (occ && typeof occ.floor_y === 'number' ? occ.floor_y : 0);
-      this._floorPlane.constant = -this.floorY;
-      this._baseFloorMesh.position.y = this.floorY - 0.008;
-      this._refGrid.position.y = this.floorY - 0.002;
+      const endPointer = (e) => {
+        const v = this._view2D;
+        const wasDragging = v.dragging;
+        v.pointers.delete(e.pointerId);
+        if (v.pointers.size < 2) {
+          v.pinchStartDist = 0;
+        }
+        if (v.pointers.size === 0) {
+          v.dragging = false;
+        }
+        if (wasDragging && v.pointers.size === 0 && e.button === 0 && !this.placementMode) {
+          const moveDist = Math.hypot((e.clientX || 0) - v.downX, (e.clientY || 0) - v.downY);
+          if (moveDist < 6) {
+            const w = this._screenToWorld2D(e.clientX, e.clientY);
+            const hit = this._pickObject2D(w.x, w.z, false);
+            if (hit && hit.raw) {
+              this.onObjectClick(hit.raw);
+            }
+          }
+        }
+      };
 
-      // 1. Load colored 3D room point cloud
-      const pointsPayload = sceneData.points || sceneData.scene_points || null;
-      this._buildPointCloud(pointsPayload);
+      dom.addEventListener('pointerup', endPointer);
+      dom.addEventListener('pointercancel', endPointer);
 
-      // 2. Load detected semantic 3D bounding boxes & labels
-      const objectsList =
-        (sceneData.objects && Array.isArray(sceneData.objects.objects) && sceneData.objects.objects) ||
-        (Array.isArray(sceneData.objects) ? sceneData.objects : []) ||
-        (sceneData.scene_objects && Array.isArray(sceneData.scene_objects.objects) ? sceneData.scene_objects.objects : []);
-      this._buildObjectBoxes(objectsList);
-
-      // 3. Load 2D occupancy grid overlay
-      if (occ) {
-        this._buildOccupancyOverlay(occ);
-      }
-
-      // 4. Position virtual laptop
-      const laptopPose =
-        sceneData.laptop_pose ||
-        (sceneData.objects && sceneData.objects.laptop_pose) ||
-        (sceneData.scene_objects && sceneData.scene_objects.laptop_pose) ||
-        null;
-      if (laptopPose && Array.isArray(laptopPose.position)) {
-        this.setLaptopPose(laptopPose.position, laptopPose.yaw || 0);
-      }
-
-      // 5. Sync avatar initial pose if provided
-      const initPose = sceneData.avatar_pose || sceneData.agent_pose || sceneData.default_avatar_pose || null;
-      if (initPose && Array.isArray(initPose.position)) {
-        this.setAvatarPose(initPose.position, initPose.yaw || 0, true);
-      } else {
-        this._avatarPos.y = this.floorY;
-        this.avatarGroup.position.y = this.floorY;
-      }
-
-      // Frame nicely if first load
-      if (this.cameraMode === 'overview') {
-        this.setCameraMode('overview');
-      }
+      dom.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const v = this._view2D;
+        if (this.cameraMode !== 'free') {
+          this.cameraMode = 'free';
+          this.onCameraModeChange('free');
+        }
+        const before = this._screenToWorld2D(e.clientX, e.clientY);
+        const factor = e.deltaY > 0 ? 0.88 : 1.14;
+        const nextZoom = clamp(v.targetZoom * factor, 18, 360);
+        v.targetZoom = nextZoom;
+        v.zoom = v.zoom + (nextZoom - v.zoom) * 0.55;
+        const after = this._screenToWorld2D(e.clientX, e.clientY);
+        v.targetCenterX += before.x - after.x;
+        v.targetCenterZ += before.z - after.z;
+      }, { passive: false });
     }
 
-    _buildPointCloud(payload) {
-      if (!payload) return;
+    _startLoop2D() {
+      let lastNow = performance.now();
+      const tick = (now) => {
+        this._rafId = requestAnimationFrame(tick);
+        const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
+        lastNow = now;
+        this._elapsed += dt;
+
+        this._updateAvatarKinematics(dt);
+        this._laptopOpenCurrent += (this._laptopOpenTarget - this._laptopOpenCurrent) * Math.min(1, dt * 6.5);
+        this._updateCamera2D(dt);
+        this._renderFallback2D();
+      };
+      this._rafId = requestAnimationFrame(tick);
+    }
+
+    _updateCamera2D(dt) {
+      const v = this._view2D;
+      if (this.cameraMode === 'follow') {
+        v.targetCenterX = this._avatarPos.x;
+        v.targetCenterZ = this._avatarPos.z;
+        v.targetZoom = clamp(Math.min(this._width2D, this._height2D) * 0.22, 85, 165);
+      } else if (this.cameraMode === 'laptop') {
+        v.targetCenterX = this._laptopPose.position[0];
+        v.targetCenterZ = this._laptopPose.position[2];
+        v.targetZoom = clamp(Math.min(this._width2D, this._height2D) * 0.34, 130, 240);
+      }
+
+      const smooth = Math.min(1, dt * 8.5);
+      v.centerX += (v.targetCenterX - v.centerX) * smooth;
+      v.centerZ += (v.targetCenterZ - v.centerZ) * smooth;
+      v.zoom += (v.targetZoom - v.zoom) * smooth;
+    }
+
+    _renderFallback2D() {
+      const ctx = this._ctx2d;
+      if (!ctx) return;
+
+      const W = this._width2D;
+      const H = this._height2D;
+      const v = this._view2D;
+      const t = this._elapsed;
+
+      // 1. Deep sci-fi radial background
+      const bg = ctx.createRadialGradient(W * 0.5, H * 0.45, 20, W * 0.5, H * 0.5, Math.max(W, H) * 0.72);
+      bg.addColorStop(0, '#0a1630');
+      bg.addColorStop(1, '#040814');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, W, H);
+
+      // 2. World-aligned 1m tactical coordinate grid
+      const minWX = Math.floor(v.centerX - (W * 0.5) / v.zoom) - 1;
+      const maxWX = Math.ceil(v.centerX + (W * 0.5) / v.zoom) + 1;
+      const minWZ = Math.floor(v.centerZ - (H * 0.5) / v.zoom) - 1;
+      const maxWZ = Math.ceil(v.centerZ + (H * 0.5) / v.zoom) + 1;
+
+      ctx.lineWidth = 1;
+      for (let gx = minWX; gx <= maxWX; gx++) {
+        const sx = W * 0.5 + (gx - v.centerX) * v.zoom;
+        ctx.strokeStyle = gx === 0 ? 'rgba(0, 240, 255, 0.22)' : 'rgba(0, 240, 255, 0.075)';
+        ctx.beginPath();
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, H);
+        ctx.stroke();
+      }
+      for (let gz = minWZ; gz <= maxWZ; gz++) {
+        const sy = H * 0.5 + (gz - v.centerZ) * v.zoom;
+        ctx.strokeStyle = gz === 0 ? 'rgba(0, 240, 255, 0.22)' : 'rgba(0, 240, 255, 0.075)';
+        ctx.beginPath();
+        ctx.moveTo(0, sy);
+        ctx.lineTo(W, sy);
+        ctx.stroke();
+      }
+
+      // 3. 2D Occupancy Grid overlay when toggled
+      if (this.gridVisible && this._occ2D && this._occ2D.canvas) {
+        const o = this._occ2D;
+        const tl = this._worldToScreen2D(o.originX, o.originZ);
+        const drawW = o.worldW * v.zoom;
+        const drawH = o.worldH * v.zoom;
+        ctx.save();
+        ctx.imageSmoothingEnabled = false;
+        ctx.globalAlpha = 0.88;
+        ctx.drawImage(o.canvas, tl.x, tl.y, drawW, drawH);
+        ctx.restore();
+      }
+
+      // 4. Colored 3D Room Point Cloud (top-down X/Z projection)
+      if (this._points2D && this._points2D.count > 0) {
+        const pts = this._points2D;
+        const ptSize = clamp(v.zoom * 0.044, 1.8, 5.5);
+        const halfPt = ptSize * 0.5;
+        const xs = pts.x;
+        const zs = pts.z;
+        const cols = pts.colors;
+        const n = pts.count;
+
+        for (let i = 0; i < n; i++) {
+          const sx = W * 0.5 + (xs[i] - v.centerX) * v.zoom;
+          const sy = H * 0.5 + (zs[i] - v.centerZ) * v.zoom;
+          if (sx < -6 || sx > W + 6 || sy < -6 || sy > H + 6) continue;
+          ctx.fillStyle = cols[i];
+          ctx.fillRect(sx - halfPt, sy - halfPt, ptSize, ptSize);
+        }
+      }
+
+      // 5. Labeled Semantic Object Bounding Boxes
+      for (let i = 0; i < this._objects2D.length; i++) {
+        const obj = this._objects2D[i];
+        const isHighlighted = Boolean(this._highlightedId && obj.idLower === this._highlightedId);
+        const center = this._worldToScreen2D(obj.cx, obj.cz);
+        const bw = Math.max(14, obj.w * v.zoom);
+        const bh = Math.max(14, obj.d * v.zoom);
+        const strokeHex = isHighlighted ? 0xffb020 : obj.colorHex;
+
+        ctx.save();
+        ctx.fillStyle = hexToRgba(strokeHex, isHighlighted ? 0.24 : 0.11);
+        ctx.strokeStyle = hexToRgba(strokeHex, isHighlighted ? 1.0 : 0.78);
+        ctx.lineWidth = isHighlighted ? 2.6 : 1.5;
+        drawRoundedRect(ctx, center.x - bw * 0.5, center.y - bh * 0.5, bw, bh, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        // Pulsing highlight ring on selected object
+        if (isHighlighted) {
+          const ringR = Math.max(bw, bh) * 0.58 + Math.sin(t * 5) * 4;
+          ctx.strokeStyle = 'rgba(255, 176, 32, ' + (0.55 + 0.35 * Math.sin(t * 5)).toFixed(2) + ')';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(center.x, center.y, ringR, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // Pill label
+        const label = obj.name.slice(0, 22);
+        ctx.font = '600 11px "Segoe UI", system-ui, sans-serif';
+        const tw = ctx.measureText(label).width;
+        const pillW = tw + 12;
+        const pillH = 18;
+        const px = center.x - pillW * 0.5;
+        const py = center.y - bh * 0.5 - pillH - 4;
+        ctx.fillStyle = 'rgba(5, 12, 26, 0.86)';
+        ctx.strokeStyle = hexToRgba(strokeHex, 0.85);
+        ctx.lineWidth = 1;
+        drawRoundedRect(ctx, px, py, pillW, pillH, 6);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = isHighlighted ? '#fef3c7' : '#e8f4ff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, center.x, py + pillH * 0.5);
+        ctx.restore();
+      }
+
+      // Highlight ring fallback when highlighted position isn't in _objects2D
+      if (this._highlightPos2D && !this._highlightedId) {
+        const hp = this._worldToScreen2D(this._highlightPos2D.x, this._highlightPos2D.z);
+        const rad = Math.max(18, (this._highlightPos2D.radius || 0.5) * v.zoom) + Math.sin(t * 5) * 3;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 176, 32, 0.85)';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(hp.x, hp.y, rad, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 6. Glowing Cyan A* Path + Animated Energy Beads
+      if (this._path2D && this._path2D.length >= 2) {
+        const screenPts = this._path2D.map((p) => this._worldToScreen2D(p.x, p.z));
+        ctx.save();
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        // Outer cyan glow
+        ctx.strokeStyle = 'rgba(0, 240, 255, 0.32)';
+        ctx.lineWidth = 9;
+        ctx.beginPath();
+        ctx.moveTo(screenPts[0].x, screenPts[0].y);
+        for (let i = 1; i < screenPts.length; i++) ctx.lineTo(screenPts[i].x, screenPts[i].y);
+        ctx.stroke();
+
+        // Bright core line
+        ctx.strokeStyle = '#00f0ff';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(screenPts[0].x, screenPts[0].y);
+        for (let i = 1; i < screenPts.length; i++) ctx.lineTo(screenPts[i].x, screenPts[i].y);
+        ctx.stroke();
+
+        // Animated beads along path
+        const segLens = [];
+        let totalLen = 0;
+        for (let i = 1; i < screenPts.length; i++) {
+          const l = Math.hypot(screenPts[i].x - screenPts[i - 1].x, screenPts[i].y - screenPts[i - 1].y);
+          segLens.push(l);
+          totalLen += l;
+        }
+        if (totalLen > 4) {
+          for (let bIdx = 0; bIdx < 5; bIdx++) {
+            const frac = ((t * 0.42) + bIdx / 5) % 1;
+            let dist = frac * totalLen;
+            let bx = screenPts[0].x;
+            let by = screenPts[0].y;
+            for (let s = 0; s < segLens.length; s++) {
+              if (dist <= segLens[s] || s === segLens.length - 1) {
+                const segF = segLens[s] > 0 ? clamp(dist / segLens[s], 0, 1) : 0;
+                bx = screenPts[s].x + (screenPts[s + 1].x - screenPts[s].x) * segF;
+                by = screenPts[s].y + (screenPts[s + 1].y - screenPts[s].y) * segF;
+                break;
+              }
+              dist -= segLens[s];
+            }
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.arc(bx, by, 3.6, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        // Goal ring
+        const goal = screenPts[screenPts.length - 1];
+        const goalR = 11 + 3 * Math.sin(t * 4.5);
+        ctx.strokeStyle = '#00f0ff';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.arc(goal.x, goal.y, goalR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 7. Virtual Laptop Icon
+      if (this._laptopPose && Array.isArray(this._laptopPose.position)) {
+        const lp = this._worldToScreen2D(this._laptopPose.position[0], this._laptopPose.position[2]);
+        const yaw = this._laptopPose.yaw || 0;
+        const lw = clamp(0.42 * v.zoom, 20, 46);
+        const lh = clamp(0.28 * v.zoom, 14, 32);
+        const isOpen = this._laptopOpenCurrent > 0.15;
+
+        ctx.save();
+        ctx.translate(lp.x, lp.y);
+        // Align top-down icon rotation with 3D yaw (screen faces local +Z)
+        ctx.rotate(-yaw);
+
+        if (isOpen) {
+          // Subtle screen glow cone toward +Z
+          const glow = ctx.createRadialGradient(0, lh * 0.25, 2, 0, lh * 0.4, lw * 0.95);
+          glow.addColorStop(0, 'rgba(0, 240, 255, 0.36)');
+          glow.addColorStop(1, 'rgba(0, 240, 255, 0)');
+          ctx.fillStyle = glow;
+          ctx.beginPath();
+          ctx.arc(0, lh * 0.35, lw * 0.95, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Laptop chassis
+        ctx.fillStyle = '#142038';
+        ctx.strokeStyle = isOpen ? '#00f0ff' : '#8b5cf6';
+        ctx.lineWidth = 2;
+        drawRoundedRect(ctx, -lw * 0.5, -lh * 0.5, lw, lh, 3);
+        ctx.fill();
+        ctx.stroke();
+
+        // Screen bezel strip along rear (-Z) edge
+        ctx.fillStyle = isOpen ? '#38bdf8' : '#6366f1';
+        ctx.fillRect(-lw * 0.42, -lh * 0.46, lw * 0.84, Math.max(3, lh * 0.22));
+        ctx.restore();
+
+        // Laptop label
+        ctx.save();
+        ctx.font = '700 10px "Segoe UI", system-ui, sans-serif';
+        const lapLbl = isOpen ? 'Laptop (Active)' : 'Laptop';
+        const ltw = ctx.measureText(lapLbl).width;
+        drawRoundedRect(ctx, lp.x - ltw * 0.5 - 6, lp.y + lh * 0.5 + 4, ltw + 12, 16, 5);
+        ctx.fillStyle = 'rgba(6, 13, 28, 0.88)';
+        ctx.fill();
+        ctx.strokeStyle = isOpen ? 'rgba(0, 240, 255, 0.85)' : 'rgba(139, 92, 246, 0.75)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = isOpen ? '#7deeff' : '#c4b5fd';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(lapLbl, lp.x, lp.y + lh * 0.5 + 12);
+        ctx.restore();
+      }
+
+      // 8. Animated Avatar Dot + Facing Wedge
+      {
+        const ap = this._worldToScreen2D(this._avatarPos.x, this._avatarPos.z);
+        const st = this._isMovingAlongPath ? 'walking' : this.agentState;
+        const stHex = STATE_COLORS[st] || 0x00f0ff;
+        const stCss = hexToCss(stHex);
+        // Forward direction in XZ plane is (sin(yaw), cos(yaw))
+        const facingAngle = Math.atan2(Math.cos(this._avatarYaw), Math.sin(this._avatarYaw));
+        const avatarR = clamp(v.zoom * 0.17, 9, 18);
+
+        ctx.save();
+
+        // Planning radar pulse ring
+        if (st === 'planning_path') {
+          const rPhase = (t * 1.6) % 1;
+          ctx.strokeStyle = hexToRgba(0x38bdf8, (1 - rPhase) * 0.8);
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(ap.x, ap.y, avatarR + rPhase * avatarR * 3.4, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // Inspecting amber scan cone
+        if (st === 'inspecting') {
+          const scanLen = avatarR * 4.2;
+          const wobble = Math.sin(t * 3.5) * 0.14;
+          ctx.fillStyle = 'rgba(255, 176, 32, 0.22)';
+          ctx.strokeStyle = 'rgba(255, 176, 32, 0.65)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(ap.x, ap.y);
+          ctx.arc(ap.x, ap.y, scanLen, facingAngle - 0.36 + wobble, facingAngle + 0.36 + wobble);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        // Facing directional wedge
+        const wedgeLen = avatarR * 2.5;
+        const wedgeGrad = ctx.createRadialGradient(ap.x, ap.y, avatarR * 0.4, ap.x, ap.y, wedgeLen);
+        wedgeGrad.addColorStop(0, hexToRgba(stHex, 0.55));
+        wedgeGrad.addColorStop(1, hexToRgba(stHex, 0.0));
+        ctx.fillStyle = wedgeGrad;
+        ctx.beginPath();
+        ctx.moveTo(ap.x, ap.y);
+        ctx.arc(ap.x, ap.y, wedgeLen, facingAngle - 0.5, facingAngle + 0.5);
+        ctx.closePath();
+        ctx.fill();
+
+        // Vocal pulse ring while talking
+        if (this.mouthAmplitude > 0.05 || st === 'talking') {
+          const boost = Math.max(this.mouthAmplitude, 0.2);
+          ctx.strokeStyle = hexToRgba(0xf472b6, 0.65);
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(ap.x, ap.y, avatarR + 5 + boost * 10, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // Ground telemetry halo ring
+        ctx.strokeStyle = hexToRgba(stHex, 0.72);
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(ap.x, ap.y, avatarR + 4 + Math.sin(t * 3) * 1.4, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Core avatar dot
+        ctx.fillStyle = '#09152a';
+        ctx.strokeStyle = stCss;
+        ctx.lineWidth = 2.8;
+        ctx.beginPath();
+        ctx.arc(ap.x, ap.y, avatarR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Glowing inner core
+        ctx.fillStyle = stCss;
+        ctx.beginPath();
+        ctx.arc(ap.x, ap.y, avatarR * 0.46, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp nose pip showing exact facing direction
+        const noseX = ap.x + Math.cos(facingAngle) * (avatarR * 0.92);
+        const noseY = ap.y + Math.sin(facingAngle) * (avatarR * 0.92);
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(noseX, noseY, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      // 9. Placement Mode Ghost Preview
+      if (this.placementMode && this._hoverWorld2D) {
+        const hp = this._worldToScreen2D(this._hoverWorld2D.x, this._hoverWorld2D.z);
+        ctx.save();
+        ctx.strokeStyle = '#00f0ff';
+        ctx.fillStyle = 'rgba(0, 240, 255, 0.18)';
+        ctx.setLineDash([4, 3]);
+        ctx.lineWidth = 2;
+        ctx.strokeRect(hp.x - 16, hp.y - 11, 32, 22);
+        ctx.fillRect(hp.x - 16, hp.y - 11, 32, 22);
+        ctx.setLineDash([]);
+
+        ctx.font = '600 11px monospace';
+        ctx.fillStyle = '#cffafe';
+        ctx.textAlign = 'center';
+        ctx.fillText('Place on ' + this._hoverWorld2D.placed_on, hp.x, hp.y - 18);
+        ctx.restore();
+      }
+
+      // 10. Subtle Corner Tactical Badge & 1m Scale Bar
+      ctx.save();
+      const scalePx = clamp(v.zoom, 24, 180);
+      const scaleMeters = scalePx >= v.zoom ? 1 : (scalePx / v.zoom);
+      const sx = 14;
+      const sy = H - 18;
+      ctx.strokeStyle = 'rgba(0, 240, 255, 0.65)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 4);
+      ctx.lineTo(sx, sy);
+      ctx.lineTo(sx + scalePx, sy);
+      ctx.lineTo(sx + scalePx, sy - 4);
+      ctx.stroke();
+
+      ctx.font = '600 10px monospace';
+      ctx.fillStyle = 'rgba(146, 171, 200, 0.85)';
+      ctx.textAlign = 'left';
+      ctx.fillText(scaleMeters.toFixed(scaleMeters === 1 ? 0 : 1) + 'm  •  2D TACTICAL MAP', sx, sy - 9);
+      ctx.restore();
+    }
+
+    // ---- Shared Scene Data Parsers ----
+
+    _parsePointCloudPayload(payload) {
+      if (!payload) return null;
 
       let flatPos = null;
       let flatCol = null;
@@ -1331,7 +1852,7 @@
         }
       }
 
-      if (!flatPos || flatPos.length < 3) return;
+      if (!flatPos || flatPos.length < 3) return null;
 
       const count = Math.floor(flatPos.length / 3);
       if (!flatCol || flatCol.length < count * 3) {
@@ -1342,7 +1863,6 @@
           flatCol[i * 3 + 2] = 0.95;
         }
       } else {
-        // Auto-normalize if RGB values are in 0..255
         let maxC = 0;
         for (let i = 0; i < Math.min(flatCol.length, 600); i++) {
           if (flatCol[i] > maxC) maxC = flatCol[i];
@@ -1354,7 +1874,6 @@
         }
       }
 
-      // Compute bounds
       let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity, maxY = -Infinity;
       for (let i = 0; i < count; i++) {
         const x = flatPos[i * 3];
@@ -1378,9 +1897,565 @@
         };
       }
 
+      return { count, flatPos, flatCol };
+    }
+
+    _parseObjectDescriptor(obj, idx) {
+      const palette = [0x00f0ff, 0x8b5cf6, 0x38bdf8, 0x10b981, 0x60a5fa];
+      const name = obj.name || obj.label || obj.id || ('object_' + idx);
+      const id = String(obj.id || name);
+
+      let w = 0.6, h = 0.6, d = 0.6;
+      if (Array.isArray(obj.dimensions) && obj.dimensions.length >= 3) {
+        w = Math.max(0.12, Number(obj.dimensions[0]) || 0.6);
+        h = Math.max(0.08, Number(obj.dimensions[1]) || 0.6);
+        d = Math.max(0.12, Number(obj.dimensions[2]) || 0.6);
+      } else if (obj.dimensions && typeof obj.dimensions === 'object') {
+        w = Math.max(0.12, Number(obj.dimensions.width || obj.dimensions.w || obj.dimensions.x) || 0.6);
+        h = Math.max(0.08, Number(obj.dimensions.height || obj.dimensions.h || obj.dimensions.y) || 0.6);
+        d = Math.max(0.12, Number(obj.dimensions.depth || obj.dimensions.d || obj.dimensions.z) || 0.6);
+      } else if (Array.isArray(obj.bbox_min) && Array.isArray(obj.bbox_max)) {
+        w = Math.max(0.12, Math.abs(obj.bbox_max[0] - obj.bbox_min[0]));
+        h = Math.max(0.08, Math.abs(obj.bbox_max[1] - obj.bbox_min[1]));
+        d = Math.max(0.12, Math.abs(obj.bbox_max[2] - obj.bbox_min[2]));
+      }
+
+      let cx = 0, cy = this.floorY + h * 0.5, cz = 0;
+      if (Array.isArray(obj.position) && obj.position.length >= 3) {
+        cx = Number(obj.position[0]) || 0;
+        cy = Number(obj.position[1]);
+        cz = Number(obj.position[2]) || 0;
+        if (!Number.isFinite(cy) || (cy <= this.floorY + 0.02 && h > 0.25)) {
+          cy = this.floorY + h * 0.5;
+        }
+      } else if (Array.isArray(obj.bbox_min) && Array.isArray(obj.bbox_max)) {
+        cx = (obj.bbox_min[0] + obj.bbox_max[0]) * 0.5;
+        cy = (obj.bbox_min[1] + obj.bbox_max[1]) * 0.5;
+        cz = (obj.bbox_min[2] + obj.bbox_max[2]) * 0.5;
+      }
+
+      const isLaptop = String(obj.label || name).toLowerCase().includes('laptop');
+      const defaultColor = isLaptop ? 0x8b5cf6 : palette[idx % palette.length];
+
+      return {
+        id,
+        idLower: id.toLowerCase(),
+        name: String(name),
+        nameLower: String(name).toLowerCase(),
+        labelLower: String(obj.label || name).toLowerCase(),
+        w,
+        h,
+        d,
+        cx,
+        cy,
+        cz,
+        topY: cy + h * 0.5,
+        isLaptop,
+        colorHex: defaultColor,
+        raw: obj
+      };
+    }
+
+    _createOccupancyCanvas(occ) {
+      const grid = occ && occ.grid;
+      if (!Array.isArray(grid) || grid.length === 0 || !Array.isArray(grid[0])) return null;
+
+      const rows = grid.length;
+      const cols = grid[0].length;
+      const res = Number(occ.resolution) || 0.1;
+      const originX = Number(occ.origin_x) || -(cols * res * 0.5);
+      const originZ = Number(occ.origin_z) || -(rows * res * 0.5);
+
+      const cellPx = 8;
+      const canvas = document.createElement('canvas');
+      canvas.width = cols * cellPx;
+      canvas.height = rows * cellPx;
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      for (let r = 0; r < rows; r++) {
+        const rowArr = grid[r];
+        for (let c = 0; c < cols; c++) {
+          const val = rowArr[c];
+          ctx.fillStyle = (val === 1 || val === true)
+            ? 'rgba(255, 59, 107, 0.50)'
+            : 'rgba(16, 185, 129, 0.18)';
+          ctx.fillRect(c * cellPx, r * cellPx, cellPx - 1, cellPx - 1);
+        }
+      }
+
+      return {
+        canvas,
+        originX,
+        originZ,
+        worldW: cols * res,
+        worldH: rows * res
+      };
+    }
+
+    // ---- Public Scene API (Identical for 3D WebGL and 2D Tactical Map) ----
+
+    setPlacementMode(enabled) {
+      this.placementMode = Boolean(enabled);
+      this._hoverWorld2D = null;
+      if (this.webglAvailable && this._placementGhost) {
+        this._placementGhost.visible = false;
+      }
+      if (document.body) {
+        document.body.classList.toggle('placing-laptop', this.placementMode);
+      }
+    }
+
+    setGridOverlayVisible(visible) {
+      this.gridVisible = Boolean(visible);
+      if (this.webglAvailable && this.gridOverlayGroup) {
+        this.gridOverlayGroup.visible = this.gridVisible;
+      }
+    }
+
+    setCameraMode(mode) {
+      const valid = ['free', 'follow', 'overview', 'laptop'];
+      if (valid.indexOf(mode) === -1) return;
+      this.cameraMode = mode;
+      this.onCameraModeChange(mode);
+
+      if (!this.webglAvailable) {
+        if (mode === 'overview') {
+          this._fitView2D(false);
+        } else if (mode === 'laptop') {
+          this._view2D.targetCenterX = this._laptopPose.position[0];
+          this._view2D.targetCenterZ = this._laptopPose.position[2];
+          this._view2D.targetZoom = clamp(Math.min(this._width2D, this._height2D) * 0.34, 130, 240);
+        } else if (mode === 'follow') {
+          this._view2D.targetCenterX = this._avatarPos.x;
+          this._view2D.targetCenterZ = this._avatarPos.z;
+          this._view2D.targetZoom = clamp(Math.min(this._width2D, this._height2D) * 0.22, 85, 165);
+        }
+        return;
+      }
+
+      if (mode === 'overview') {
+        const b = this._roomBounds;
+        const span = Math.max(b.maxX - b.minX, b.maxZ - b.minZ, 4.5);
+        this._orbit.desiredTarget.set(b.centerX, this.floorY + 0.4, b.centerZ);
+        this._orbit.desiredTheta = 0.65;
+        this._orbit.desiredPhi = 0.68;
+        this._orbit.desiredRadius = clamp(span * 1.18, 5.2, 12.0);
+      } else if (mode === 'laptop') {
+        this._aimCameraAtLaptop();
+      }
+    }
+
+    _aimCameraAtLaptop() {
+      if (!this.webglAvailable || !this.laptopGroup) return;
+      const lp = this.laptopGroup.position;
+      const yaw = this.laptopGroup.rotation.y;
+      this._orbit.desiredTarget.set(lp.x, lp.y + 0.14, lp.z);
+      this._orbit.desiredTheta = yaw;
+      this._orbit.desiredPhi = 1.32;
+      this._orbit.desiredRadius = 0.66;
+    }
+
+    setAgentState(state) {
+      const norm = String(state || 'idle').toLowerCase();
+      this.agentState = norm;
+
+      if (norm === 'opening_laptop' || norm === 'typing' || norm === 'browsing') {
+        this._laptopOpenTarget = 1;
+      }
+
+      if (!this.webglAvailable) return;
+
+      const hex = STATE_COLORS[norm] || 0x00f0ff;
+      if (this._avatarAccentMat) this._avatarAccentMat.color.setHex(hex);
+      if (this._avatarGroundRing) this._avatarGroundRing.material.color.setHex(hex);
+      if (this._avatarLight) this._avatarLight.color.setHex(hex);
+      if (norm !== 'inspecting' && this._inspectBeam) {
+        this._inspectBeam.visible = false;
+      }
+    }
+
+    setMouthAmplitude(amp) {
+      this.mouthAmplitude = clamp(Number(amp) || 0, 0, 1);
+    }
+
+    setAvatarPose(position, yaw, instant) {
+      if (!Array.isArray(position) || position.length < 3) return;
+      const x = Number(position[0]) || 0;
+      const y = Number(position[1]);
+      const z = Number(position[2]) || 0;
+      const resolvedY = Number.isFinite(y) ? y : this.floorY;
+
+      this._avatarTargetPos.set(x, resolvedY, z);
+      if (typeof yaw === 'number' && Number.isFinite(yaw)) {
+        this._avatarTargetYaw = yaw;
+      }
+      if (instant) {
+        this._walkQueue = [];
+        this._isMovingAlongPath = false;
+        this._avatarPos.copy(this._avatarTargetPos);
+        this._avatarYaw = this._avatarTargetYaw;
+        if (this.webglAvailable && this.avatarGroup) {
+          this.avatarGroup.position.copy(this._avatarPos);
+          this.avatarGroup.rotation.y = this._avatarYaw;
+        }
+      } else if (!this._isMovingAlongPath) {
+        const dist = this._avatarPos.distanceTo(this._avatarTargetPos);
+        if (dist > 0.08) {
+          this._walkQueue = [this._avatarTargetPos.clone()];
+          this._isMovingAlongPath = true;
+        }
+      }
+    }
+
+    walkAlongPath(waypoints, finalYaw) {
+      if (!Array.isArray(waypoints) || waypoints.length === 0) return;
+      const pts = waypoints
+        .filter((p) => Array.isArray(p) && p.length >= 2)
+        .map((p) => makeVec3(
+          Number(p[0]) || 0,
+          p.length >= 3 && Number.isFinite(Number(p[1])) ? Number(p[1]) : this.floorY,
+          Number(p.length >= 3 ? p[2] : p[1]) || 0
+        ));
+
+      if (pts.length === 0) return;
+
+      this.setPlannedPath(pts);
+
+      if (pts.length > 1 && pts[0].distanceTo(this._avatarPos) < 0.2) {
+        this._walkQueue = pts.slice(1);
+      } else {
+        this._walkQueue = pts.slice();
+      }
+      this._isMovingAlongPath = this._walkQueue.length > 0;
+      if (typeof finalYaw === 'number' && Number.isFinite(finalYaw)) {
+        this._avatarTargetYaw = finalYaw;
+      }
+    }
+
+    setPlannedPath(waypoints) {
+      if (!this.webglAvailable) {
+        this._path2D = [];
+        if (!Array.isArray(waypoints) || waypoints.length < 2) return;
+        const pts2d = waypoints.map((p) => {
+          if (p && typeof p.x === 'number' && typeof p.z === 'number') {
+            return { x: p.x, z: p.z };
+          }
+          return {
+            x: Number(p[0]) || 0,
+            z: Number(p.length >= 3 ? p[2] : p[1]) || 0
+          };
+        });
+        const clean2d = [pts2d[0]];
+        for (let i = 1; i < pts2d.length; i++) {
+          const prev = clean2d[clean2d.length - 1];
+          if (Math.hypot(pts2d[i].x - prev.x, pts2d[i].z - prev.z) > 0.03) {
+            clean2d.push(pts2d[i]);
+          }
+        }
+        if (clean2d.length >= 2) {
+          this._path2D = clean2d;
+        }
+        return;
+      }
+
+      while (this.pathGroup.children.length > 0) {
+        const child = this.pathGroup.children[0];
+        this.pathGroup.remove(child);
+        disposeObject3D(child);
+      }
+      this._pathPulseBeads = [];
+      this._pathCurve = null;
+      this._pathGoalRing = null;
+
+      if (!Array.isArray(waypoints) || waypoints.length < 2) return;
+
+      const vectors = waypoints.map((p) => {
+        if (p instanceof THREE.Vector3 || (p && typeof p.x === 'number' && typeof p.z === 'number')) {
+          return new THREE.Vector3(p.x, this.floorY + 0.045, p.z);
+        }
+        return new THREE.Vector3(
+          Number(p[0]) || 0,
+          this.floorY + 0.045,
+          Number(p.length >= 3 ? p[2] : p[1]) || 0
+        );
+      });
+
+      const clean = [vectors[0]];
+      for (let i = 1; i < vectors.length; i++) {
+        if (vectors[i].distanceTo(clean[clean.length - 1]) > 0.03) {
+          clean.push(vectors[i]);
+        }
+      }
+      if (clean.length < 2) return;
+
+      const curve = new THREE.CatmullRomCurve3(clean, false, 'centripetal', 0.25);
+      this._pathCurve = curve;
+
+      const tubeGeo = new THREE.TubeGeometry(curve, Math.max(24, clean.length * 10), 0.024, 8, false);
+      const tubeMat = new THREE.MeshBasicMaterial({
+        color: 0x00f0ff,
+        transparent: true,
+        opacity: 0.85
+      });
+      this.pathGroup.add(new THREE.Mesh(tubeGeo, tubeMat));
+
+      const linePts = curve.getPoints(Math.max(32, clean.length * 12));
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+      const lineMat = new THREE.LineBasicMaterial({ color: 0xa5f3fc, transparent: true, opacity: 0.95 });
+      this.pathGroup.add(new THREE.Line(lineGeo, lineMat));
+
+      const beadGeo = new THREE.SphereGeometry(0.042, 10, 8);
+      const beadMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+      for (let i = 0; i < 5; i++) {
+        const bead = new THREE.Mesh(beadGeo, beadMat);
+        bead.userData.phase = i / 5;
+        this.pathGroup.add(bead);
+        this._pathPulseBeads.push(bead);
+      }
+
+      const goal = clean[clean.length - 1];
+      const goalRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.24, 0.018, 10, 32),
+        new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.88 })
+      );
+      goalRing.rotation.x = Math.PI / 2;
+      goalRing.position.set(goal.x, this.floorY + 0.025, goal.z);
+      this.pathGroup.add(goalRing);
+      this._pathGoalRing = goalRing;
+    }
+
+    setLaptopPose(position, yaw) {
+      if (!Array.isArray(position) || position.length < 3) return;
+      this._laptopPose = {
+        position: [Number(position[0]) || 0, Number(position[1]) || 0, Number(position[2]) || 0],
+        yaw: typeof yaw === 'number' && Number.isFinite(yaw) ? yaw : this._laptopPose.yaw
+      };
+      if (this.webglAvailable && this.laptopGroup) {
+        this.laptopGroup.position.set(
+          this._laptopPose.position[0],
+          this._laptopPose.position[1],
+          this._laptopPose.position[2]
+        );
+        this.laptopGroup.rotation.y = this._laptopPose.yaw;
+      }
+      if (this.cameraMode === 'laptop') {
+        if (this.webglAvailable) {
+          this._aimCameraAtLaptop();
+        } else {
+          this._view2D.targetCenterX = this._laptopPose.position[0];
+          this._view2D.targetCenterZ = this._laptopPose.position[2];
+        }
+      }
+    }
+
+    openLaptop(open) {
+      this._laptopOpenTarget = open === false ? 0 : 1;
+    }
+
+    updateLaptopScreen(payload) {
+      this._laptopScreenData = payload || null;
+      this._laptopOpenTarget = 1;
+      if (this.webglAvailable) {
+        this._renderLaptopCanvas(payload);
+      }
+    }
+
+    highlightObject(idOrName, info) {
+      const key = String(idOrName || '').toLowerCase();
+
+      if (!this.webglAvailable) {
+        this._highlightedId = null;
+        this._highlightPos2D = null;
+        let matched2d = null;
+        for (let i = 0; i < this._objects2D.length; i++) {
+          const o = this._objects2D[i];
+          if (
+            o.idLower === key ||
+            o.nameLower === key ||
+            o.labelLower === key ||
+            (key && o.nameLower.includes(key))
+          ) {
+            matched2d = o;
+            break;
+          }
+        }
+        if (matched2d) {
+          this._highlightedId = matched2d.idLower;
+          this._highlightPos2D = { x: matched2d.cx, z: matched2d.cz, radius: Math.max(matched2d.w, matched2d.d) * 0.65 };
+          this._inspectTargetPos = makeVec3(matched2d.cx, matched2d.cy, matched2d.cz);
+        } else if (info && Array.isArray(info.position) && info.position.length >= 3) {
+          this._highlightPos2D = { x: Number(info.position[0]) || 0, z: Number(info.position[2]) || 0, radius: 0.55 };
+          this._inspectTargetPos = makeVec3(info.position[0], info.position[1], info.position[2]);
+        }
+        return;
+      }
+
+      this._objectEntries.forEach((entry) => {
+        entry.lineMat.color.setHex(entry.defaultColor);
+        entry.lineMat.opacity = 0.72;
+        entry.fillMat.opacity = 0.05;
+      });
+
+      let matched = null;
+      this._objectEntries.forEach((entry) => {
+        if (
+          entry.idLower === key ||
+          entry.nameLower === key ||
+          entry.labelLower === key ||
+          (key && entry.nameLower.includes(key))
+        ) {
+          matched = entry;
+        }
+      });
+
+      if (matched) {
+        this._highlightedId = matched.idLower;
+        matched.lineMat.color.setHex(0xffb020);
+        matched.lineMat.opacity = 1.0;
+        matched.fillMat.opacity = 0.16;
+
+        this._highlightRing.visible = true;
+        this._highlightRing.position.set(matched.center.x, this.floorY + 0.025, matched.center.z);
+        const radius = Math.max(0.45, Math.max(matched.size.x, matched.size.z) * 0.65);
+        this._highlightRing.scale.set(radius / 0.55, radius / 0.55, 1);
+        this._inspectTargetPos = matched.center.clone();
+      } else if (info && Array.isArray(info.position) && info.position.length >= 3) {
+        this._highlightRing.visible = true;
+        this._highlightRing.position.set(info.position[0], this.floorY + 0.025, info.position[2]);
+        this._highlightRing.scale.set(1, 1, 1);
+        this._inspectTargetPos = new THREE.Vector3(info.position[0], info.position[1], info.position[2]);
+      }
+    }
+
+    loadScene(sceneData) {
+      if (!sceneData) return;
+
+      const occ = sceneData.occupancy_grid || sceneData.occupancy || null;
+      this.floorY = typeof sceneData.floor_y === 'number'
+        ? sceneData.floor_y
+        : (occ && typeof occ.floor_y === 'number' ? occ.floor_y : 0);
+
+      const pointsPayload = sceneData.points || sceneData.scene_points || null;
+      const objectsList =
+        (sceneData.objects && Array.isArray(sceneData.objects.objects) && sceneData.objects.objects) ||
+        (Array.isArray(sceneData.objects) ? sceneData.objects : []) ||
+        (sceneData.scene_objects && Array.isArray(sceneData.scene_objects.objects) ? sceneData.scene_objects.objects : []);
+
+      const laptopPose =
+        sceneData.laptop_pose ||
+        (sceneData.objects && sceneData.objects.laptop_pose) ||
+        (sceneData.scene_objects && sceneData.scene_objects.laptop_pose) ||
+        null;
+
+      const initPose = sceneData.avatar_pose || sceneData.agent_pose || sceneData.default_avatar_pose || null;
+
+      if (!this.webglAvailable) {
+        this.setPlannedPath([]);
+        this._highlightedId = null;
+        this._highlightPos2D = null;
+        this._inspectTargetPos = null;
+        this._points2D = null;
+        this._objects2D = [];
+        this._occ2D = null;
+
+        // 1. Parse point cloud into fast 2D projection buffers
+        const parsedCloud = this._parsePointCloudPayload(pointsPayload);
+        if (parsedCloud && parsedCloud.count > 0) {
+          const maxPts = 14000;
+          const step = Math.max(1, Math.ceil(parsedCloud.count / maxPts));
+          const outCount = Math.ceil(parsedCloud.count / step);
+          const xs = new Float32Array(outCount);
+          const zs = new Float32Array(outCount);
+          const colors = new Array(outCount);
+          let k = 0;
+          for (let i = 0; i < parsedCloud.count && k < outCount; i += step) {
+            xs[k] = parsedCloud.flatPos[i * 3];
+            zs[k] = parsedCloud.flatPos[i * 3 + 2];
+            const r = clamp(Math.round(parsedCloud.flatCol[i * 3] * 255), 0, 255);
+            const g = clamp(Math.round(parsedCloud.flatCol[i * 3 + 1] * 255), 0, 255);
+            const b = clamp(Math.round(parsedCloud.flatCol[i * 3 + 2] * 255), 0, 255);
+            colors[k] = 'rgb(' + r + ',' + g + ',' + b + ')';
+            k++;
+          }
+          this._points2D = { count: k, x: xs, z: zs, colors };
+        }
+
+        // 2. Parse objects for 2D bounding boxes
+        if (Array.isArray(objectsList)) {
+          this._objects2D = objectsList
+            .filter(Boolean)
+            .map((obj, idx) => this._parseObjectDescriptor(obj, idx));
+        }
+
+        // 3. Pre-render 2D occupancy grid canvas
+        if (occ) {
+          this._occ2D = this._createOccupancyCanvas(occ);
+        }
+
+        // 4. Laptop & avatar poses
+        if (laptopPose && Array.isArray(laptopPose.position)) {
+          this.setLaptopPose(laptopPose.position, laptopPose.yaw || 0);
+        }
+        if (initPose && Array.isArray(initPose.position)) {
+          this.setAvatarPose(initPose.position, initPose.yaw || 0, true);
+        } else {
+          this._avatarPos.y = this.floorY;
+        }
+
+        this._fitView2D(true);
+        return;
+      }
+
+      // ---- 3D WebGL Scene Load ----
+      [this.pointCloudGroup, this.objectsGroup, this.gridOverlayGroup].forEach((grp) => {
+        while (grp.children.length > 0) {
+          const child = grp.children[0];
+          grp.remove(child);
+          disposeObject3D(child);
+        }
+      });
+      this.setPlannedPath([]);
+      this._objectEntries.clear();
+      this._objectHitMeshes = [];
+      this._highlightedId = null;
+      this._inspectTargetPos = null;
+      this._highlightRing.visible = false;
+
+      this._floorPlane.constant = -this.floorY;
+      this._baseFloorMesh.position.y = this.floorY - 0.008;
+      this._refGrid.position.y = this.floorY - 0.002;
+
+      this._buildPointCloud(pointsPayload);
+      this._buildObjectBoxes(objectsList);
+
+      if (occ) {
+        this._buildOccupancyOverlay(occ);
+      }
+
+      if (laptopPose && Array.isArray(laptopPose.position)) {
+        this.setLaptopPose(laptopPose.position, laptopPose.yaw || 0);
+      }
+
+      if (initPose && Array.isArray(initPose.position)) {
+        this.setAvatarPose(initPose.position, initPose.yaw || 0, true);
+      } else {
+        this._avatarPos.y = this.floorY;
+        this.avatarGroup.position.y = this.floorY;
+      }
+
+      if (this.cameraMode === 'overview') {
+        this.setCameraMode('overview');
+      }
+    }
+
+    _buildPointCloud(payload) {
+      const parsed = this._parsePointCloudPayload(payload);
+      if (!parsed) return;
+
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(flatPos, 3));
-      geo.setAttribute('color', new THREE.Float32BufferAttribute(flatCol, 3));
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(parsed.flatPos, 3));
+      geo.setAttribute('color', new THREE.Float32BufferAttribute(parsed.flatCol, 3));
 
       const mat = new THREE.PointsMaterial({
         size: 0.044,
@@ -1397,133 +2472,65 @@
     _buildObjectBoxes(objects) {
       if (!Array.isArray(objects)) return;
 
-      const palette = [0x00f0ff, 0x8b5cf6, 0x38bdf8, 0x10b981, 0x60a5fa];
-
       objects.forEach((obj, idx) => {
         if (!obj) return;
-        const name = obj.name || obj.label || obj.id || ('object_' + idx);
-        const id = String(obj.id || name);
+        const d = this._parseObjectDescriptor(obj, idx);
 
-        let w = 0.6, h = 0.6, d = 0.6;
-        if (Array.isArray(obj.dimensions) && obj.dimensions.length >= 3) {
-          w = Math.max(0.12, Number(obj.dimensions[0]) || 0.6);
-          h = Math.max(0.08, Number(obj.dimensions[1]) || 0.6);
-          d = Math.max(0.12, Number(obj.dimensions[2]) || 0.6);
-        } else if (obj.dimensions && typeof obj.dimensions === 'object') {
-          w = Math.max(0.12, Number(obj.dimensions.width || obj.dimensions.w || obj.dimensions.x) || 0.6);
-          h = Math.max(0.08, Number(obj.dimensions.height || obj.dimensions.h || obj.dimensions.y) || 0.6);
-          d = Math.max(0.12, Number(obj.dimensions.depth || obj.dimensions.d || obj.dimensions.z) || 0.6);
-        } else if (Array.isArray(obj.bbox_min) && Array.isArray(obj.bbox_max)) {
-          w = Math.max(0.12, Math.abs(obj.bbox_max[0] - obj.bbox_min[0]));
-          h = Math.max(0.08, Math.abs(obj.bbox_max[1] - obj.bbox_min[1]));
-          d = Math.max(0.12, Math.abs(obj.bbox_max[2] - obj.bbox_min[2]));
-        }
-
-        let cx = 0, cy = this.floorY + h * 0.5, cz = 0;
-        if (Array.isArray(obj.position) && obj.position.length >= 3) {
-          cx = Number(obj.position[0]) || 0;
-          cy = Number(obj.position[1]);
-          cz = Number(obj.position[2]) || 0;
-          // If position.y looks like floor base (0) for a tall object, lift center to h/2
-          if (!Number.isFinite(cy) || (cy <= this.floorY + 0.02 && h > 0.25)) {
-            cy = this.floorY + h * 0.5;
-          }
-        } else if (Array.isArray(obj.bbox_min) && Array.isArray(obj.bbox_max)) {
-          cx = (obj.bbox_min[0] + obj.bbox_max[0]) * 0.5;
-          cy = (obj.bbox_min[1] + obj.bbox_max[1]) * 0.5;
-          cz = (obj.bbox_min[2] + obj.bbox_max[2]) * 0.5;
-        }
-
-        const isLaptop = String(obj.label || name).toLowerCase().includes('laptop');
-        const defaultColor = isLaptop ? 0x8b5cf6 : palette[idx % palette.length];
-
-        const boxGeo = new THREE.BoxGeometry(w, h, d);
+        const boxGeo = new THREE.BoxGeometry(d.w, d.h, d.d);
         const edgesGeo = new THREE.EdgesGeometry(boxGeo);
         const lineMat = new THREE.LineBasicMaterial({
-          color: defaultColor,
+          color: d.colorHex,
           transparent: true,
-          opacity: isLaptop ? 0.45 : 0.72
+          opacity: d.isLaptop ? 0.45 : 0.72
         });
         const wire = new THREE.LineSegments(edgesGeo, lineMat);
-        wire.position.set(cx, cy, cz);
+        wire.position.set(d.cx, d.cy, d.cz);
         this.objectsGroup.add(wire);
 
-        // Faint translucent hit volume for clicking & laptop placement on desk/table
         const fillMat = new THREE.MeshBasicMaterial({
-          color: defaultColor,
+          color: d.colorHex,
           transparent: true,
           opacity: 0.05,
           depthWrite: false
         });
         const hitMesh = new THREE.Mesh(boxGeo, fillMat);
-        hitMesh.position.set(cx, cy, cz);
+        hitMesh.position.set(d.cx, d.cy, d.cz);
         hitMesh.userData.objectInfo = obj;
-        hitMesh.userData.topY = cy + h * 0.5;
+        hitMesh.userData.topY = d.topY;
         this.objectsGroup.add(hitMesh);
-        if (!isLaptop) {
+        if (!d.isLaptop) {
           this._objectHitMeshes.push(hitMesh);
         }
 
-        // Crisp floating label sprite
-        const dimText = w.toFixed(1) + 'x' + h.toFixed(1) + 'm';
-        const label = this._createLabelSprite(name + ' (' + dimText + ')', '#' + defaultColor.toString(16).padStart(6, '0'));
-        label.position.set(cx, cy + h * 0.5 + 0.18, cz);
+        const dimText = d.w.toFixed(1) + 'x' + d.h.toFixed(1) + 'm';
+        const label = this._createLabelSprite(d.name + ' (' + dimText + ')', hexToCss(d.colorHex));
+        label.position.set(d.cx, d.topY + 0.18, d.cz);
         label.scale.set(0.86, 0.215, 1);
         this.objectsGroup.add(label);
 
-        this._objectEntries.set(id.toLowerCase(), {
-          idLower: id.toLowerCase(),
-          nameLower: String(name).toLowerCase(),
-          labelLower: String(obj.label || name).toLowerCase(),
-          defaultColor,
+        this._objectEntries.set(d.idLower, {
+          idLower: d.idLower,
+          nameLower: d.nameLower,
+          labelLower: d.labelLower,
+          defaultColor: d.colorHex,
           lineMat,
           fillMat,
-          center: new THREE.Vector3(cx, cy, cz),
-          size: new THREE.Vector3(w, h, d)
+          center: new THREE.Vector3(d.cx, d.cy, d.cz),
+          size: new THREE.Vector3(d.w, d.h, d.d)
         });
       });
     }
 
     _buildOccupancyOverlay(occ) {
-      const grid = occ.grid;
-      if (!Array.isArray(grid) || grid.length === 0 || !Array.isArray(grid[0])) return;
+      const built = this._createOccupancyCanvas(occ);
+      if (!built) return;
 
-      const rows = grid.length;
-      const cols = grid[0].length;
-      const res = Number(occ.resolution) || 0.1;
-      const originX = Number(occ.origin_x) || -(cols * res * 0.5);
-      const originZ = Number(occ.origin_z) || -(rows * res * 0.5);
-
-      const cellPx = 8;
-      const canvas = document.createElement('canvas');
-      canvas.width = cols * cellPx;
-      canvas.height = rows * cellPx;
-      const ctx = canvas.getContext('2d');
-
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-      for (let r = 0; r < rows; r++) {
-        const rowArr = grid[r];
-        for (let c = 0; c < cols; c++) {
-          const val = rowArr[c];
-          if (val === 1 || val === true) {
-            ctx.fillStyle = 'rgba(255, 59, 107, 0.50)';
-          } else {
-            ctx.fillStyle = 'rgba(16, 185, 129, 0.18)';
-          }
-          ctx.fillRect(c * cellPx, r * cellPx, cellPx - 1, cellPx - 1);
-        }
-      }
-
-      const tex = new THREE.CanvasTexture(canvas);
+      const tex = new THREE.CanvasTexture(built.canvas);
       tex.magFilter = THREE.NearestFilter;
       tex.minFilter = THREE.LinearFilter;
 
-      const worldW = cols * res;
-      const worldH = rows * res;
-
       const plane = new THREE.Mesh(
-        new THREE.PlaneGeometry(worldW, worldH),
+        new THREE.PlaneGeometry(built.worldW, built.worldH),
         new THREE.MeshBasicMaterial({
           map: tex,
           transparent: true,
@@ -1533,33 +2540,20 @@
         })
       );
       plane.rotation.x = -Math.PI / 2;
-      plane.position.set(originX + worldW * 0.5, this.floorY + 0.016, originZ + worldH * 0.5);
+      plane.position.set(
+        built.originX + built.worldW * 0.5,
+        this.floorY + 0.016,
+        built.originZ + built.worldH * 0.5
+      );
       this.gridOverlayGroup.add(plane);
     }
 
-    // ---- Animation Loop ----
+    // ---- Shared Kinematics & 3D Animation Loop ----
 
-    _startLoop() {
-      const tick = () => {
-        this._rafId = requestAnimationFrame(tick);
-        const dt = Math.min(0.05, this._clock.getDelta());
-        this._elapsed += dt;
-
-        this._updateAvatar(dt);
-        this._updateLaptop(dt);
-        this._updatePathEffects(dt);
-        this._updateCamera(dt);
-
-        this.renderer.render(this.scene, this.camera);
-      };
-      this._rafId = requestAnimationFrame(tick);
-    }
-
-    _updateAvatar(dt) {
+    _updateAvatarKinematics(dt) {
       const t = this._elapsed;
       let moving = false;
 
-      // 1. Follow A* waypoints smoothly
       if (this._walkQueue.length > 0) {
         const nextWp = this._walkQueue[0];
         const dx = nextWp.x - this._avatarPos.x;
@@ -1584,12 +2578,8 @@
           }
         }
       } else {
-        // Smoothly orient toward target yaw when stationary
         this._avatarYaw = lerpAngle(this._avatarYaw, this._avatarTargetYaw, Math.min(1, dt * 7));
       }
-
-      this.avatarGroup.position.copy(this._avatarPos);
-      this.avatarGroup.rotation.y = this._avatarYaw;
 
       if (t - this._lastPoseBroadcast > 0.25) {
         this._lastPoseBroadcast = t;
@@ -1599,7 +2589,38 @@
         });
       }
 
-      // 2. Articulated limb & state-specific animations
+      return moving;
+    }
+
+    _startLoop() {
+      const tick = () => {
+        this._rafId = requestAnimationFrame(tick);
+        const dt = Math.min(0.05, this._clock.getDelta());
+        this._elapsed += dt;
+
+        this._updateAvatar(dt);
+        this._updateLaptop(dt);
+        this._updatePathEffects(dt);
+        this._updateCamera(dt);
+
+        if (!this._contextLost && this.renderer) {
+          try {
+            this.renderer.render(this.scene, this.camera);
+          } catch (_renderErr) {
+            this._contextLost = true;
+          }
+        }
+      };
+      this._rafId = requestAnimationFrame(tick);
+    }
+
+    _updateAvatar(dt) {
+      const t = this._elapsed;
+      const moving = this._updateAvatarKinematics(dt);
+
+      this.avatarGroup.position.copy(this._avatarPos);
+      this.avatarGroup.rotation.y = this._avatarYaw;
+
       const st = moving ? 'walking' : this.agentState;
       const damp = Math.min(1, dt * 11);
 
@@ -1631,7 +2652,6 @@
         targetHeadYaw = Math.sin(t * 3.2) * 0.35;
         targetLeftShoulderX = -0.35;
         targetRightShoulderX = -0.35;
-        // Expanding floor radar pulse
         const rPhase = (t * 1.6) % 1;
         this._avatarRadarRing.scale.setScalar(1 + rPhase * 3.5);
         this._avatarRadarRing.material.opacity = (1 - rPhase) * 0.75;
@@ -1670,7 +2690,6 @@
         targetRightElbowX = -0.8;
         targetHeadYaw = Math.sin(t * 2.1) * 0.14;
       } else {
-        // idle
         targetHeadYaw = Math.sin(t * 0.85) * 0.16;
       }
 
@@ -1692,13 +2711,11 @@
       this._avatarHead.rotation.y += (targetHeadYaw - this._avatarHead.rotation.y) * damp;
       this._avatarBody.position.y = bodyBob;
 
-      // Halo rings rotation speed scales with cognitive state
       const haloSpeed = (st === 'thinking' || st === 'planning_path') ? 4.4 : 1.1;
       this._haloOuter.rotation.z += dt * haloSpeed;
       this._haloInner.rotation.z -= dt * haloSpeed * 1.4;
       this._haloInner.rotation.y += dt * haloSpeed * 0.6;
 
-      // Animated mouth / vocal equalizer bars
       const amp = this.mouthAmplitude;
       const talkingBoost = st === 'talking' ? Math.max(amp, 0.12) : amp;
       for (let i = 0; i < this._mouthBars.length; i++) {
@@ -1710,7 +2727,6 @@
         bar.material.color.setHex(talkingBoost > 0.08 ? 0xf472b6 : (STATE_COLORS[st] || 0x00f0ff));
       }
 
-      // Highlight ring gentle pulse
       if (this._highlightRing.visible) {
         this._highlightRing.rotation.z += dt * 1.2;
         this._highlightRing.material.opacity = 0.55 + 0.35 * Math.sin(t * 5.0);
@@ -1718,10 +2734,9 @@
     }
 
     _updateLaptop(dt) {
-      // Smooth lid hinge: 0 => closed (Math.PI / 2), 1 => open 108 deg (-0.314 rad past vertical)
       this._laptopOpenCurrent += (this._laptopOpenTarget - this._laptopOpenCurrent) * Math.min(1, dt * 6.5);
       const closedAngle = Math.PI / 2;
-      const openAngle = -0.314; // 108 degrees open from closed flat position
+      const openAngle = -0.314;
       this._laptopLidPivot.rotation.x = closedAngle + (openAngle - closedAngle) * this._laptopOpenCurrent;
       this._laptopScreenLight.intensity = this._laptopOpenCurrent * 0.7;
     }
@@ -1772,8 +2787,16 @@
 
     dispose() {
       if (this._rafId) cancelAnimationFrame(this._rafId);
-      window.removeEventListener('resize', this._onResize);
-      this.renderer.dispose();
+      if (this._onResize) window.removeEventListener('resize', this._onResize);
+      if (this.canvas && this._onContextLost) {
+        this.canvas.removeEventListener('webglcontextlost', this._onContextLost, false);
+      }
+      if (this.canvas && this._onContextRestored) {
+        this.canvas.removeEventListener('webglcontextrestored', this._onContextRestored, false);
+      }
+      if (this.renderer && typeof this.renderer.dispose === 'function') {
+        this.renderer.dispose();
+      }
     }
   }
 

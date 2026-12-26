@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
@@ -230,6 +233,74 @@ def create_app(
         if result.get("ok"):
             tool_registry.reset_poses()
             await hub.broadcast({"type": "scene_updated", "scan_id": result.get("scan_id")})
+        return result
+
+    @app.post("/api/scanner/upload")
+    async def api_scanner_upload(payload: dict[str, Any] = Body(...)) -> Any:
+        max_decoded_bytes = 30 * 1024 * 1024  # 30 MB decoded cap
+        max_b64_chars = ((max_decoded_bytes + 2) // 3) * 4
+
+        body = payload or {}
+        filename = body.get("filename")
+        content_b64 = body.get("content_b64")
+        scan_name = body.get("scan_name")
+
+        if not isinstance(filename, str) or not filename.strip():
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "code": "invalid_payload", "error": "filename must be a non-empty string."},
+            )
+        if not isinstance(content_b64, str) or not content_b64.strip():
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "code": "invalid_payload", "error": "content_b64 must be a non-empty base64 string."},
+            )
+
+        b64_str = content_b64.strip()
+        if b64_str.startswith("data:") and ";base64," in b64_str:
+            b64_str = b64_str.split(";base64,", 1)[1]
+        b64_clean = re.sub(r"\s+", "", b64_str)
+
+        if len(b64_clean) > max_b64_chars:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "ok": False,
+                    "code": "file_too_large",
+                    "error": f"Uploaded file exceeds the {max_decoded_bytes // (1024 * 1024)} MB size limit.",
+                },
+            )
+
+        try:
+            raw_bytes = base64.b64decode(b64_clean, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "code": "invalid_base64", "error": f"Failed to decode base64 file content: {exc}"},
+            )
+
+        if len(raw_bytes) > max_decoded_bytes:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "ok": False,
+                    "code": "file_too_large",
+                    "error": f"Uploaded file exceeds the {max_decoded_bytes // (1024 * 1024)} MB size limit.",
+                },
+            )
+
+        resolved_scan_name = str(scan_name).strip() if isinstance(scan_name, str) and scan_name.strip() else None
+        result = await asyncio.to_thread(
+            room_scanner.import_point_cloud_file,
+            filename=filename.strip(),
+            raw_bytes=raw_bytes,
+            scan_name=resolved_scan_name,
+        )
+        if not result.get("ok"):
+            return JSONResponse(status_code=400, content=result)
+
+        tool_registry.reset_poses()
+        await hub.broadcast({"type": "scene_updated", "scan_id": result.get("scan_id")})
         return result
 
     @app.post("/api/scanner/ingest/start")

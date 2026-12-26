@@ -68,6 +68,12 @@
           </select>
         </div>
 
+        <button type="button" class="hud-btn btn-secondary" id="btn-upload-room" title="Load a downloaded .ply or .glb room file">
+          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M12 16V4m0 0l-4 4m4-4l4 4M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>Load File (.PLY/.GLB)</span>
+        </button>
+        <input type="file" id="room-file-input" accept=".ply,.glb" class="hidden" />
+
         <button type="button" class="hud-btn btn-toggle" id="btn-place-laptop" title="Click anywhere in the 3D room to place or move the Virtual Laptop">
           <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M4 6a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v10H4V6zm-2 12h20l-1.5 2h-17L2 18z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
           <span>Place Laptop</span>
