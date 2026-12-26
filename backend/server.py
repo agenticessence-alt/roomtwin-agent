@@ -232,6 +232,77 @@ def create_app(
             await hub.broadcast({"type": "scene_updated", "scan_id": result.get("scan_id")})
         return result
 
+    @app.post("/api/scanner/ingest/start")
+    async def api_scanner_ingest_start(payload: Optional[dict[str, Any]] = Body(default=None)) -> dict[str, Any]:
+        body = payload or {}
+        scan_name = str(body.get("scan_name") or "android_scan")
+        return room_scanner.start_ingest_session(scan_name=scan_name)
+
+    @app.post("/api/scanner/ingest/frame")
+    async def api_scanner_ingest_frame(payload: dict[str, Any] = Body(...)) -> Any:
+        body = payload or {}
+        try:
+            ingest_id = str(body.get("ingest_id") or "")
+            raw_w = body.get("width", 0)
+            raw_h = body.get("height", 0)
+            if isinstance(raw_w, bool) or isinstance(raw_h, bool):
+                raise ValueError("width and height must be integers.")
+            width = int(raw_w)
+            height = int(raw_h)
+            fx = float(body.get("fx", 0.0))
+            fy = float(body.get("fy", 0.0))
+            cx = float(body.get("cx", 0.0))
+            cy = float(body.get("cy", 0.0))
+            depth_scale = float(body.get("depth_scale", 0.001))
+            depth_u16_b64 = body.get("depth_u16_b64")
+            rgb_b64 = body.get("rgb_b64")
+            if not isinstance(depth_u16_b64, str) or not isinstance(rgb_b64, str):
+                raise ValueError("depth_u16_b64 and rgb_b64 must be base64 strings.")
+            pose_yaw_deg = float(body.get("pose_yaw_deg", 0.0))
+            pose_pitch_deg = float(body.get("pose_pitch_deg", 0.0))
+            pose_roll_deg = float(body.get("pose_roll_deg", 0.0))
+            pose_xyz = body.get("pose_xyz")
+        except (TypeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"ok": False, "code": "invalid_payload", "error": f"Invalid ingest frame payload: {exc}"},
+            )
+
+        result = await asyncio.to_thread(
+            room_scanner.add_ingest_frame,
+            ingest_id=ingest_id,
+            width=width,
+            height=height,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            depth_scale=depth_scale,
+            depth_u16_b64=depth_u16_b64,
+            rgb_b64=rgb_b64,
+            pose_yaw_deg=pose_yaw_deg,
+            pose_pitch_deg=pose_pitch_deg,
+            pose_roll_deg=pose_roll_deg,
+            pose_xyz=pose_xyz,
+        )
+        if not result.get("ok"):
+            status_code = 404 if result.get("code") == "unknown_ingest_session" else 400
+            return JSONResponse(status_code=status_code, content=result)
+        return result
+
+    @app.post("/api/scanner/ingest/finish")
+    async def api_scanner_ingest_finish(payload: dict[str, Any] = Body(...)) -> Any:
+        body = payload or {}
+        ingest_id = str(body.get("ingest_id") or "")
+        result = await asyncio.to_thread(room_scanner.finish_ingest_session, ingest_id=ingest_id)
+        if not result.get("ok"):
+            status_code = 404 if result.get("code") == "unknown_ingest_session" else 400
+            return JSONResponse(status_code=status_code, content=result)
+
+        tool_registry.reset_poses()
+        await hub.broadcast({"type": "scene_updated", "scan_id": result.get("scan_id")})
+        return result
+
     @app.post("/api/scans/{scan_id}/activate")
     async def api_activate_scan(scan_id: str) -> Any:
         result = room_scanner.activate_scan(scan_id)

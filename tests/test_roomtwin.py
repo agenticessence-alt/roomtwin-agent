@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gc
 import json
 import math
@@ -17,6 +18,7 @@ from typing import Any
 from unittest import mock
 
 import httpx
+import numpy as np
 from fastapi.testclient import TestClient
 
 # Ensure repository root is importable
@@ -981,6 +983,418 @@ class TestFastAPIServerAndWebSocket(unittest.TestCase):
                 r_del = client.delete("/api/sessions/rest-demo")
                 self.assertEqual(r_del.status_code, 200)
                 self.assertTrue(r_del.json()["deleted"])
+
+            gc.collect()
+
+
+def _render_synthetic_rgbd_frame(
+    *,
+    width: int = 160,
+    height: int = 120,
+    fx: float = 150.0,
+    fy: float = 150.0,
+    cx: float = 80.0,
+    cy: float = 60.0,
+    depth_scale: float = 0.001,
+    pose_yaw_deg: float = 0.0,
+    pose_pitch_deg: float = -12.0,
+    pose_roll_deg: float = 0.0,
+    pose_xyz: list[float] | None = None,
+    floor_y: float = -0.22,
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[int, int, int]]] | None = None,
+) -> dict[str, Any]:
+    """Ray-cast a synthetic 3D room (floor + axis-aligned boxes) into aligned uint16 depth + RGB888 base64."""
+    origin = np.array(pose_xyz if pose_xyz is not None else [0.0, 1.15, 0.0], dtype=np.float64)
+
+    yaw = math.radians(pose_yaw_deg)
+    pitch = math.radians(pose_pitch_deg)
+    roll = math.radians(pose_roll_deg)
+    cy_a, sy_a = math.cos(yaw), math.sin(yaw)
+    cp_a, sp_a = math.cos(pitch), math.sin(pitch)
+    cr_a, sr_a = math.cos(roll), math.sin(roll)
+    ry = np.array([[cy_a, 0.0, sy_a], [0.0, 1.0, 0.0], [-sy_a, 0.0, cy_a]], dtype=np.float64)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cp_a, -sp_a], [0.0, sp_a, cp_a]], dtype=np.float64)
+    rz = np.array([[cr_a, -sr_a, 0.0], [sr_a, cr_a, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    rot = ry @ rx @ rz
+
+    uu, vv = np.meshgrid(np.arange(width, dtype=np.float64), np.arange(height, dtype=np.float64))
+    dir_cam = np.stack([(uu - cx) / fx, -(vv - cy) / fy, -np.ones_like(uu)], axis=-1)
+    # Parameter t equals exact camera-space forward depth z = -Z_cam
+    dir_world = dir_cam @ rot.T  # (H, W, 3)
+
+    best_t = np.full((height, width), np.inf, dtype=np.float64)
+    rgb = np.zeros((height, width, 3), dtype=np.uint8)
+
+    # Intersect horizontal floor plane y = floor_y within room bounds [-2.6, 2.6] x [-2.6, 2.6]
+    dy = dir_world[:, :, 1]
+    hit_floor = dy < -1e-4
+    t_floor_safe = np.where(hit_floor, (floor_y - origin[1]) / np.where(hit_floor, dy, -1.0), 0.0)
+    fx_hit = origin[0] + t_floor_safe * dir_world[:, :, 0]
+    fz_hit = origin[2] + t_floor_safe * dir_world[:, :, 2]
+    floor_valid = (
+        hit_floor
+        & (t_floor_safe >= 0.3)
+        & (t_floor_safe <= 4.3)
+        & (np.abs(fx_hit) <= 2.6)
+        & (np.abs(fz_hit) <= 2.6)
+    )
+    best_t = np.where(floor_valid, t_floor_safe, best_t)
+    rgb[floor_valid] = np.array([72, 78, 92], dtype=np.uint8)
+
+    # Intersect axis-aligned boxes (furniture, walls) via slab method
+    for bmin, bmax, color in (boxes or []):
+        bmin_arr = np.asarray(bmin, dtype=np.float64)
+        bmax_arr = np.asarray(bmax, dtype=np.float64)
+        parallel = np.abs(dir_world) <= 1e-8
+        safe_d = np.where(parallel, 1.0, dir_world)
+        t0 = (bmin_arr[None, None, :] - origin[None, None, :]) / safe_d
+        t1 = (bmax_arr[None, None, :] - origin[None, None, :]) / safe_d
+        tmin = np.minimum(t0, t1)
+        tmax = np.maximum(t0, t1)
+        outside = parallel & ((origin[None, None, :] < bmin_arr[None, None, :]) | (origin[None, None, :] > bmax_arr[None, None, :]))
+        t_enter = np.max(np.where(parallel, -np.inf, tmin), axis=-1)
+        t_exit = np.min(np.where(parallel, np.inf, tmax), axis=-1)
+        hit = (~np.any(outside, axis=-1)) & (t_exit >= np.maximum(t_enter, 0.3)) & (t_enter >= 0.3) & (t_enter <= 4.3)
+        closer = hit & (t_enter < best_t)
+        best_t = np.where(closer, t_enter, best_t)
+        rgb[closer] = np.array(color, dtype=np.uint8)
+
+    valid_depth = np.isfinite(best_t) & (best_t >= 0.25) & (best_t <= 4.5)
+    depth_u16 = np.where(valid_depth, np.round(best_t / depth_scale), 0.0).clip(0, 65535).astype("<u2")
+
+    return {
+        "width": width,
+        "height": height,
+        "fx": fx,
+        "fy": fy,
+        "cx": cx,
+        "cy": cy,
+        "depth_scale": depth_scale,
+        "pose_yaw_deg": pose_yaw_deg,
+        "pose_pitch_deg": pose_pitch_deg,
+        "pose_roll_deg": pose_roll_deg,
+        "pose_xyz": origin.tolist(),
+        "depth_u16_b64": base64.b64encode(depth_u16.tobytes()).decode("ascii"),
+        "rgb_b64": base64.b64encode(rgb.tobytes()).decode("ascii"),
+    }
+
+
+class TestAndroidRGBDIngest(unittest.TestCase):
+    """Unit and FastAPI integration tests for pure-NumPy Android D435i RGB-D keyframe ingest."""
+
+    def _synthetic_room_boxes(self, floor_y: float = -0.22) -> list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[int, int, int]]]:
+        return [
+            # Desk / table in front (-Z): 1.2m x 0.76m x 0.70m resting on floor_y
+            ((-0.60, floor_y, -1.85), (0.60, floor_y + 0.76, -1.15), (170, 120, 75)),
+            # Tall shelf to the right (+X): 0.45m x 1.65m x 0.90m resting on floor_y
+            ((1.45, floor_y, -0.45), (1.90, floor_y + 1.65, 0.45), (130, 95, 165)),
+            # Back wall along z = -2.45: 4.8m wide x 2.10m tall
+            ((-2.40, floor_y, -2.55), (2.40, floor_y + 2.10, -2.42), (90, 110, 130)),
+        ]
+
+    def test_ingest_pipeline_pure_numpy_ransac_objects_and_astar(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scans_dir = Path(tmp) / "scans"
+            scanner = RoomScanner(scans_dir)
+            raw_floor_y = -0.22
+            boxes = self._synthetic_room_boxes(floor_y=raw_floor_y)
+
+            # Prove ZERO dependency on pyrealsense2 or open3d
+            with mock.patch("backend.scanner.rs", None), mock.patch("backend.scanner.o3d", None):
+                started = scanner.start_ingest_session("android_studio")
+                self.assertTrue(started["ok"])
+                ingest_id = started["ingest_id"]
+                self.assertEqual(started["scan_name"], "android_studio")
+
+                yaw_angles = [0.0, -35.0, -85.0, 45.0, 125.0, 180.0]
+                prev_points = 0
+                for idx, yaw_deg in enumerate(yaw_angles, start=1):
+                    frame = _render_synthetic_rgbd_frame(
+                        pose_yaw_deg=yaw_deg,
+                        pose_pitch_deg=-15.0,
+                        pose_roll_deg=0.0,
+                        pose_xyz=[0.0, raw_floor_y + 1.15, 0.0],
+                        floor_y=raw_floor_y,
+                        boxes=boxes,
+                    )
+                    res = scanner.add_ingest_frame(ingest_id=ingest_id, **frame)
+                    self.assertTrue(res["ok"], f"Frame {idx} failed: {res}")
+                    self.assertEqual(res["ingest_id"], ingest_id)
+                    self.assertEqual(res["frame_count"], idx)
+                    self.assertGreater(res["points_accumulated"], prev_points)
+                    self.assertLessEqual(res["points_accumulated"] - prev_points, 2500)
+                    prev_points = res["points_accumulated"]
+
+                finished = scanner.finish_ingest_session(ingest_id)
+                self.assertTrue(finished["ok"], f"finish_ingest_session failed: {finished}")
+                self.assertEqual(finished["source"], "android_d435i")
+                self.assertEqual(finished["frame_count"], len(yaw_angles))
+                self.assertGreater(finished["point_count"], 500)
+                self.assertGreaterEqual(finished["object_count"], 2)
+
+                scan_id = finished["scan_id"]
+                self.assertEqual(scanner.get_active_scan_id(), scan_id)
+                scan_dir = scans_dir / scan_id
+
+                # 1. All 5 standard artifacts + scans/active.json must exist and be valid
+                for fname in ("scene.ply", "scene.glb", "scene_objects.json", "occupancy_grid.json", "scene_points.json"):
+                    fpath = scan_dir / fname
+                    self.assertTrue(fpath.is_file(), f"Missing artifact: {fpath}")
+                    self.assertGreater(fpath.stat().st_size, 0)
+                self.assertTrue((scans_dir / "active.json").is_file())
+
+                # Verify ASCII PLY header and exact vertex count
+                ply_lines = (scan_dir / "scene.ply").read_text(encoding="ascii").splitlines()
+                self.assertEqual(ply_lines[0], "ply")
+                v_line = next(ln for ln in ply_lines[:15] if ln.startswith("element vertex "))
+                v_count = int(v_line.split()[-1])
+                end_hdr = ply_lines.index("end_header")
+                self.assertEqual(len(ply_lines) - (end_hdr + 1), v_count)
+
+                # Verify binary glTF 2.0 (.glb) header
+                glb_bytes = (scan_dir / "scene.glb").read_bytes()
+                magic, version, total_len = struct.unpack("<4sII", glb_bytes[:12])
+                self.assertEqual(magic, b"glTF")
+                self.assertEqual(version, 2)
+                self.assertEqual(total_len, len(glb_bytes))
+
+                # 2. Verify RANSAC floor leveling shifted floor from y=-0.22m to y=0.0m
+                pts_json = json.loads((scan_dir / "scene_points.json").read_text(encoding="utf-8"))
+                pts_arr = np.asarray(pts_json["positions"], dtype=np.float32).reshape(-1, 3)
+                floor_band = pts_arr[pts_arr[:, 1] < 0.08]
+                self.assertGreater(floor_band.shape[0], 100)
+                self.assertAlmostEqual(float(np.median(floor_band[:, 1])), 0.0, delta=0.04)
+
+                # 3. Verify semantic obstacle detection and laptop placement on table-height cluster
+                objs_meta = json.loads((scan_dir / "scene_objects.json").read_text(encoding="utf-8"))
+                self.assertEqual(objs_meta["floor_y"], 0.0)
+                objects = objs_meta["objects"]
+                table_objs = [o for o in objects if o["label"] == "desk_or_table"]
+                self.assertGreaterEqual(len(table_objs), 1, f"Expected desk_or_table in {[o['name'] for o in objects]}")
+                table = table_objs[0]
+                self.assertAlmostEqual(table["bbox_max"][1], 0.76, delta=0.12)
+                self.assertAlmostEqual(table["position"][0], 0.0, delta=0.35)
+                self.assertAlmostEqual(table["position"][2], -1.5, delta=0.35)
+
+                laptop_pose = objs_meta["laptop_pose"]
+                self.assertEqual(laptop_pose["placed_on"], table["name"])
+                self.assertAlmostEqual(laptop_pose["position"][1], table["bbox_max"][1], delta=0.05)
+
+                # 4. Verify occupancy grid marks table obstacle and leaves walkable floor free
+                occ = json.loads((scan_dir / "occupancy_grid.json").read_text(encoding="utf-8"))
+                self.assertAlmostEqual(occ["resolution"], 0.1, places=3)
+                tc, tr = world_to_grid(table["position"][0], table["position"][2], occ)
+                self.assertEqual(occ["grid"][tr][tc], 1, "Table center must be marked occupied")
+
+                # 5. Verify A* walking in the newly ingested Android scan
+                avatar_start = objs_meta["default_avatar_pose"]["position"]
+                walk_to_table = plan_path(avatar_start, table["position"], occ, standoff_m=0.55)
+                self.assertTrue(walk_to_table["ok"], f"A* path to table failed: {walk_to_table}")
+                _assert_path_obstacle_free(self, walk_to_table["waypoints"], occ)
+
+                # 6. Verify in-memory ingest buffer was deleted after finish
+                reuse_finish = scanner.finish_ingest_session(ingest_id)
+                self.assertFalse(reuse_finish["ok"])
+                self.assertEqual(reuse_finish["code"], "unknown_ingest_session")
+
+                reuse_frame = scanner.add_ingest_frame(
+                    ingest_id=ingest_id,
+                    **_render_synthetic_rgbd_frame(width=16, height=12, fx=15.0, fy=15.0, cx=8.0, cy=6.0),
+                )
+                self.assertFalse(reuse_frame["ok"])
+                self.assertEqual(reuse_frame["code"], "unknown_ingest_session")
+
+    def test_ingest_validation_and_empty_session_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scanner = RoomScanner(Path(tmp) / "scans")
+
+            # Unknown session
+            r_unk = scanner.finish_ingest_session("ing_does_not_exist")
+            self.assertFalse(r_unk["ok"])
+            self.assertEqual(r_unk["code"], "unknown_ingest_session")
+
+            # Empty session (0 frames) fails cleanly and cleans up buffer
+            s_empty = scanner.start_ingest_session("empty_scan")
+            r_empty = scanner.finish_ingest_session(s_empty["ingest_id"])
+            self.assertFalse(r_empty["ok"])
+            self.assertEqual(r_empty["code"], "empty_ingest_session")
+            self.assertEqual(scanner.finish_ingest_session(s_empty["ingest_id"])["code"], "unknown_ingest_session")
+
+            # Validation errors on frame payload
+            s_val = scanner.start_ingest_session("val_scan")
+            iid = s_val["ingest_id"]
+
+            # Oversized dimensions (> 640x480)
+            r_big = scanner.add_ingest_frame(
+                ingest_id=iid,
+                width=800,
+                height=480,
+                fx=500.0,
+                fy=500.0,
+                cx=400.0,
+                cy=240.0,
+                depth_scale=0.001,
+                depth_u16_b64="",
+                rgb_b64="",
+            )
+            self.assertFalse(r_big["ok"])
+            self.assertEqual(r_big["code"], "invalid_dimensions")
+
+            # Bad base64
+            r_b64 = scanner.add_ingest_frame(
+                ingest_id=iid,
+                width=4,
+                height=4,
+                fx=10.0,
+                fy=10.0,
+                cx=2.0,
+                cy=2.0,
+                depth_scale=0.001,
+                depth_u16_b64="!!!not-valid-base64!!!",
+                rgb_b64="AAAA",
+            )
+            self.assertFalse(r_b64["ok"])
+            self.assertEqual(r_b64["code"], "invalid_base64")
+
+            # Wrong byte length for depth/rgb
+            r_len = scanner.add_ingest_frame(
+                ingest_id=iid,
+                width=4,
+                height=4,
+                fx=10.0,
+                fy=10.0,
+                cx=2.0,
+                cy=2.0,
+                depth_scale=0.001,
+                depth_u16_b64=base64.b64encode(b"\x00" * 10).decode("ascii"),
+                rgb_b64=base64.b64encode(b"\x00" * (4 * 4 * 3)).decode("ascii"),
+            )
+            self.assertFalse(r_len["ok"])
+            self.assertEqual(r_len["code"], "invalid_payload_size")
+
+            # Valid frame with all-zero depth -> 0 valid points -> finish fails cleanly
+            r_zero = scanner.add_ingest_frame(
+                ingest_id=iid,
+                width=8,
+                height=8,
+                fx=10.0,
+                fy=10.0,
+                cx=4.0,
+                cy=4.0,
+                depth_scale=0.001,
+                depth_u16_b64=base64.b64encode(b"\x00" * (8 * 8 * 2)).decode("ascii"),
+                rgb_b64=base64.b64encode(b"\x00" * (8 * 8 * 3)).decode("ascii"),
+            )
+            self.assertTrue(r_zero["ok"])
+            self.assertEqual(r_zero["points_accumulated"], 0)
+
+            r_fin_zero = scanner.finish_ingest_session(iid)
+            self.assertFalse(r_fin_zero["ok"])
+            self.assertEqual(r_fin_zero["code"], "empty_ingest_session")
+
+    def test_fastapi_ingest_endpoints_ws_broadcast_and_walking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_store = ConfigStore(root / "config.json", env_path=root / ".env")
+            memory = SessionMemory(root / "data" / "sessions.db")
+            scanner = RoomScanner(root / "scans")
+            app = create_app(
+                base_dir=REPO_ROOT,
+                config_store=cfg_store,
+                memory=memory,
+                scanner=scanner,
+            )
+            raw_floor_y = -0.18
+            boxes = self._synthetic_room_boxes(floor_y=raw_floor_y)
+
+            with mock.patch("backend.scanner.rs", None), mock.patch("backend.scanner.o3d", None):
+                with TestClient(app) as client:
+                    # Unknown ingest_id -> 404
+                    r_bad_fin = client.post("/api/scanner/ingest/finish", json={"ingest_id": "ing_missing"})
+                    self.assertEqual(r_bad_fin.status_code, 404)
+
+                    # Start ingest session
+                    r_start = client.post("/api/scanner/ingest/start", json={"scan_name": "android_d435i"})
+                    self.assertEqual(r_start.status_code, 200)
+                    start_body = r_start.json()
+                    self.assertTrue(start_body["ok"])
+                    ingest_id = start_body["ingest_id"]
+
+                    # Invalid payload returns 400
+                    r_bad_frame = client.post(
+                        "/api/scanner/ingest/frame",
+                        json={
+                            "ingest_id": ingest_id,
+                            "width": 700,
+                            "height": 480,
+                            "fx": 150.0,
+                            "fy": 150.0,
+                            "cx": 80.0,
+                            "cy": 60.0,
+                            "depth_scale": 0.001,
+                            "depth_u16_b64": "",
+                            "rgb_b64": "",
+                        },
+                    )
+                    self.assertEqual(r_bad_frame.status_code, 400)
+
+                    # Stream 4 synthetic multi-yaw RGB-D frames
+                    for i, yaw_deg in enumerate([0.0, -45.0, -90.0, 50.0], start=1):
+                        frame = _render_synthetic_rgbd_frame(
+                            pose_yaw_deg=yaw_deg,
+                            pose_pitch_deg=-15.0,
+                            pose_roll_deg=0.0,
+                            pose_xyz=[0.0, raw_floor_y + 1.15, 0.0],
+                            floor_y=raw_floor_y,
+                            boxes=boxes,
+                        )
+                        r_fr = client.post(
+                            "/api/scanner/ingest/frame",
+                            json={"ingest_id": ingest_id, **frame},
+                        )
+                        self.assertEqual(r_fr.status_code, 200, r_fr.text)
+                        self.assertEqual(r_fr.json()["frame_count"], i)
+
+                    # Connect a live WebSocket client before finish to verify scene_updated broadcast
+                    with client.websocket_connect("/ws?session_id=ingest-ws") as ws:
+                        r_fin = client.post("/api/scanner/ingest/finish", json={"ingest_id": ingest_id})
+                        self.assertEqual(r_fin.status_code, 200, r_fin.text)
+                        fin_body = r_fin.json()
+                        self.assertTrue(fin_body["ok"])
+                        self.assertEqual(fin_body["source"], "android_d435i")
+                        self.assertEqual(fin_body["frame_count"], 4)
+                        self.assertGreater(fin_body["point_count"], 400)
+                        self.assertGreaterEqual(fin_body["object_count"], 2)
+
+                        ws_event = ws.receive_json()
+                        self.assertEqual(ws_event["type"], "scene_updated")
+                        self.assertEqual(ws_event["scan_id"], fin_body["scan_id"])
+
+                    # GET /api/scene/current serves the newly ingested Android scan
+                    r_scene = client.get("/api/scene/current")
+                    self.assertEqual(r_scene.status_code, 200)
+                    scene_body = r_scene.json()
+                    self.assertTrue(scene_body["ok"])
+                    self.assertEqual(scene_body["source"], "android_d435i")
+                    self.assertEqual(scene_body["scan_id"], fin_body["scan_id"])
+
+                    # Enable demo mode and confirm avatar walks cleanly to the detected table/laptop in the ingested room
+                    client.post("/api/config", json={"demo_mode": True})
+                    r_walk = client.post(
+                        "/api/chat",
+                        json={"session_id": "ingest-walk", "message": "Walk to the desk_or_table"},
+                    )
+                    self.assertEqual(r_walk.status_code, 200)
+                    walk_json = r_walk.json()
+                    self.assertTrue(walk_json["ok"], walk_json)
+                    walk_calls = [tc for tc in walk_json["tool_calls"] if tc["tool"] == "walk_to"]
+                    self.assertGreaterEqual(len(walk_calls), 1)
+                    self.assertTrue(walk_calls[0]["result"]["ok"])
+                    _assert_path_obstacle_free(
+                        self,
+                        walk_calls[0]["result"]["waypoints"],
+                        scene_body["occupancy_grid"],
+                    )
 
             gc.collect()
 

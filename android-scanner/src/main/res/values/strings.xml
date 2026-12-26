@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RoomTwin D435i Scanner</string>
+    <string name="default_backend_url">http://127.0.0.1:8090</string>
+    <string name="backend_url_hint">http://127.0.0.1:8090</string>
+    <string name="badge_disconnected">D435i OFFLINE</string>
+    <string name="badge_connected">D435i LIVE · 15 FPS</string>
+    <string name="disconnected_prompt">Plug in Intel RealSense D435i via USB-C (powered hub recommended)</string>
+    <string name="disconnected_subprompt">Run ./start.sh in NetHunter/Termux (127.0.0.1:8090) or enter your ROG Strix LAN IP above</string>
+    <string name="btn_start_mapping">Start Mapping</string>
+    <string name="btn_finish_mapping">Finish &amp; Build 3D Map</string>
+    <string name="btn_snap_frame">Snap Frame</string>
+    <string name="btn_open_3d">Open RoomTwin 3D</string>
+    <string name="status_idle">READY · CONNECT D435i &amp; TAP START MAPPING</string>
+    <string name="status_camera_ready">D435i STREAMING · TAP START MAPPING TO SCAN ROOM</string>
+    <string name="initial_counter">0 FRAMES · 0 PTS</string>
+    <string name="initial_imu">YAW 0° · PIT 0° · ROL 0°</string>
+</resources>

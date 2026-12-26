@@ -1,0 +1,109 @@
+name: Build RoomTwin Android D435i Scanner APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'android-scanner/**'
+      - '.github/workflows/build-android-apk.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout RoomTwin Agent
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Set up Android SDK, NDK 28.0.13004108, and CMake 3.22.1
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "ndk;28.0.13004108" \
+            "cmake;3.22.1" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "platform-tools"
+
+      - name: Shallow-clone IntelRealSense/librealsense
+        run: |
+          rm -rf /tmp/librealsense
+          git clone --depth 1 https://github.com/IntelRealSense/librealsense.git /tmp/librealsense
+
+      - name: Integrate roomtwin_scanner module and patch arm64-v8a ABI filter
+        run: |
+          LRS_ANDROID="/tmp/librealsense/wrappers/android"
+          rm -rf "${LRS_ANDROID}/roomtwin_scanner"
+          cp -r "${GITHUB_WORKSPACE}/android-scanner" "${LRS_ANDROID}/roomtwin_scanner"
+
+          # Register module in settings.gradle
+          printf "\ninclude ':roomtwin_scanner'\n" >> "${LRS_ANDROID}/settings.gradle"
+
+          # Restrict native C++ NDK build to arm64-v8a only (cuts CI build time in half)
+          sed -i "s/abiFilters 'arm64-v8a', 'x86_64'/abiFilters 'arm64-v8a'/" \
+            "${LRS_ANDROID}/librealsense/build.gradle"
+          grep -n "abiFilters" "${LRS_ANDROID}/librealsense/build.gradle"
+
+          # Give Gradle ample heap for AGP 8.9.1 + native build
+          sed -i "s/org.gradle.jvmargs=-Xmx1536m/org.gradle.jvmargs=-Xmx4096m/" \
+            "${LRS_ANDROID}/gradle.properties"
+
+          # Ensure gradle-wrapper.jar is present (librealsense .gitignore omits wrappers/android/gradle/)
+          cd "${LRS_ANDROID}"
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper --gradle-version 8.11.1
+          fi
+          chmod +x gradlew
+
+      - name: Assemble RoomTwin Scanner arm64 Debug APK
+        working-directory: /tmp/librealsense/wrappers/android
+        run: |
+          ./gradlew :roomtwin_scanner:assembleDebug --no-daemon --stacktrace
+
+      - name: Export APK artifact and print SHA-256 checksum
+        run: |
+          APK_SRC="/tmp/librealsense/wrappers/android/roomtwin_scanner/build/outputs/apk/debug/roomtwin_scanner-debug.apk"
+          APK_DST="${GITHUB_WORKSPACE}/RoomTwin-Scanner-arm64.apk"
+          cp "${APK_SRC}" "${APK_DST}"
+          ls -lh "${APK_DST}"
+          sha256sum "${APK_DST}"
+
+      - name: Upload RoomTwin-Scanner-arm64.apk workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RoomTwin-Scanner-arm64
+          path: RoomTwin-Scanner-arm64.apk
+          retention-days: 30
+
+      - name: Publish or update GitHub Release (android-scanner-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA256="$(sha256sum RoomTwin-Scanner-arm64.apk | awk '{print $1}')"
+          if gh release view android-scanner-latest >/dev/null 2>&1; then
+            gh release upload android-scanner-latest RoomTwin-Scanner-arm64.apk --clobber
+          else
+            gh release create android-scanner-latest RoomTwin-Scanner-arm64.apk \
+              --title "RoomTwin Android D435i Scanner (Latest)" \
+              --notes "Automated arm64-v8a Android companion APK for streaming aligned Intel RealSense D435i RGB-D + phone IMU keyframes into RoomTwin Agent.\n\nSHA-256: \`${SHA256}\`"
+          fi

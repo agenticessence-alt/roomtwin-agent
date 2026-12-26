@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 import os
 import re
 import struct
 import tempfile
+import threading
+import uuid
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
+
+from backend.pathfinding import find_nearest_free, grid_to_world, world_to_grid
 
 # Graceful optional hardware & CV imports so the app runs cleanly without D435i hardware attached.
 try:
@@ -353,6 +360,184 @@ def _sample_cylinder(
     return pts, cols
 
 
+def _camera_rotation_matrix_yxz(yaw_deg: float, pitch_deg: float, roll_deg: float) -> np.ndarray:
+    """Build 3x3 Y-up Three.js rotation matrix (Ry @ Rx @ Rz) from phone IMU yaw/pitch/roll in degrees."""
+    yaw = math.radians(float(yaw_deg))
+    pitch = math.radians(float(pitch_deg))
+    roll = math.radians(float(roll_deg))
+
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cr, sr = math.cos(roll), math.sin(roll)
+
+    ry = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+    rx = np.array([[1.0, 0.0, 0.0], [0.0, cp, -sp], [0.0, sp, cp]], dtype=np.float64)
+    rz = np.array([[cr, -sr, 0.0], [sr, cr, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    return (ry @ rx @ rz).astype(np.float32)
+
+
+def _voxel_downsample_numpy(
+    points: np.ndarray,
+    colors: np.ndarray,
+    voxel_size: float = 0.04,
+    max_points: int = 22000,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy 3D voxel grid averaging downsample with deterministic max-point cap."""
+    pts = np.asarray(points, dtype=np.float32).reshape(-1, 3)
+    cols = np.clip(np.asarray(colors, dtype=np.float32).reshape(-1, 3), 0.0, 1.0)
+    if pts.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.float32)
+
+    inv_v = 1.0 / max(1e-4, float(voxel_size))
+    voxel_coords = np.floor(pts.astype(np.float64) * inv_v).astype(np.int64)
+    _, inverse, counts = np.unique(voxel_coords, axis=0, return_inverse=True, return_counts=True)
+
+    n_voxels = int(counts.shape[0])
+    sum_pts = np.zeros((n_voxels, 3), dtype=np.float64)
+    sum_cols = np.zeros((n_voxels, 3), dtype=np.float64)
+    np.add.at(sum_pts, inverse, pts)
+    np.add.at(sum_cols, inverse, cols)
+
+    denom = counts[:, None].astype(np.float64)
+    ds_pts = (sum_pts / denom).astype(np.float32)
+    ds_cols = np.clip(sum_cols / denom, 0.0, 1.0).astype(np.float32)
+
+    if max_points > 0 and ds_pts.shape[0] > max_points:
+        idx = np.linspace(0, ds_pts.shape[0] - 1, int(max_points), dtype=np.int64)
+        ds_pts = ds_pts[idx]
+        ds_cols = ds_cols[idx]
+
+    return ds_pts, ds_cols
+
+
+def _ransac_level_floor_numpy(
+    points: np.ndarray,
+    distance_threshold: float = 0.045,
+    num_iterations: int = 250,
+) -> tuple[np.ndarray, float]:
+    """Pure-NumPy RANSAC dominant low-Y horizontal floor plane estimator & Y-leveler to floor_y = 0.0."""
+    pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+    n_total = int(pts.shape[0])
+    if n_total == 0:
+        return np.zeros((0, 3), dtype=np.float32), 0.0
+
+    if n_total < 30:
+        min_y = float(np.percentile(pts[:, 1], 5))
+        shifted = pts.copy()
+        shifted[:, 1] -= min_y
+        return shifted.astype(np.float32), 0.0
+
+    # Bias triplet sampling toward the lower portion of the point cloud so floor dominates over tabletops
+    y_cut = float(np.percentile(pts[:, 1], 45))
+    cand_pts = pts[pts[:, 1] <= y_cut + 0.15]
+    if cand_pts.shape[0] < 30:
+        cand_pts = pts
+
+    # Cap evaluation set during RANSAC search for <5ms performance on mobile CPUs
+    if n_total > 4000:
+        eval_idx = np.linspace(0, n_total - 1, 4000, dtype=np.int64)
+        eval_pts = pts[eval_idx]
+    else:
+        eval_pts = pts
+
+    rng = np.random.default_rng(1337)
+    n_cand = int(cand_pts.shape[0])
+    triplets = rng.integers(0, n_cand, size=(int(num_iterations), 3))
+    p0 = cand_pts[triplets[:, 0]]
+    p1 = cand_pts[triplets[:, 1]]
+    p2 = cand_pts[triplets[:, 2]]
+
+    normals = np.cross(p1 - p0, p2 - p0)
+    norms = np.linalg.norm(normals, axis=1)
+    valid = norms > 1e-6
+    if np.any(valid):
+        normals = normals[valid] / norms[valid, None]
+        p0_valid = p0[valid]
+        # Orient normals upward (+Y)
+        flip = normals[:, 1] < 0.0
+        normals[flip] *= -1.0
+        # Keep near-horizontal planes (within ~31 deg of horizontal)
+        horiz = normals[:, 1] >= 0.85
+        normals = normals[horiz]
+        p0_valid = p0_valid[horiz]
+    else:
+        normals = np.zeros((0, 3), dtype=np.float64)
+        p0_valid = np.zeros((0, 3), dtype=np.float64)
+
+    if normals.shape[0] > 0:
+        offsets = -np.sum(normals * p0_valid, axis=1)
+        signed = eval_pts @ normals.T + offsets[None, :]
+        inlier_counts = np.sum(np.abs(signed) <= distance_threshold, axis=0)
+        below_fracs = np.mean(signed < -0.10, axis=0)
+        # Penalize planes that have substantial points below them (e.g., tabletops above a floor)
+        scores = inlier_counts * np.where(
+            below_fracs <= 0.12,
+            1.0,
+            np.maximum(0.05, 1.0 - 2.2 * below_fracs),
+        )
+        best_idx = int(np.argmax(scores))
+        best_normal = normals[best_idx]
+        best_d = float(offsets[best_idx])
+
+        full_signed = pts @ best_normal + best_d
+        inlier_mask = np.abs(full_signed) <= distance_threshold
+        min_inliers = max(20, int(0.03 * n_total))
+
+        if int(inlier_mask.sum()) >= min_inliers:
+            inlier_pts = pts[inlier_mask]
+            # SVD least-squares refinement of the floor plane normal
+            centered = inlier_pts - inlier_pts.mean(axis=0, keepdims=True)
+            _, _, vh = np.linalg.svd(centered, full_matrices=False)
+            refined = vh[-1]
+            if refined[1] < 0.0:
+                refined = -refined
+            final_normal = refined if refined[1] >= 0.85 else best_normal
+
+            rot = _rotation_align_to_y(final_normal)
+            leveled = pts @ rot.T
+            floor_offset = float(np.median(leveled[inlier_mask, 1]))
+            leveled[:, 1] -= floor_offset
+            return leveled.astype(np.float32), 0.0
+
+    # Fallback: simple low-percentile vertical shift
+    min_y = float(np.percentile(pts[:, 1], 2))
+    shifted = pts.copy()
+    shifted[:, 1] -= min_y
+    return shifted.astype(np.float32), 0.0
+
+
+def _connected_components_2d(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """Pure-NumPy/stdlib 8-connected components labeling on a 2D binary uint8 mask."""
+    h, w = mask.shape
+    labels = np.zeros((h, w), dtype=np.int32)
+    current_label = 0
+    rows, cols = np.nonzero(mask)
+    if rows.size == 0:
+        return labels, 0
+
+    neighbor_offsets = (
+        (-1, -1), (-1, 0), (-1, 1),
+        (0, -1),           (0, 1),
+        (1, -1),  (1, 0),  (1, 1),
+    )
+
+    for start_r, start_c in zip(rows.tolist(), cols.tolist()):
+        if labels[start_r, start_c] != 0:
+            continue
+        current_label += 1
+        labels[start_r, start_c] = current_label
+        queue: deque[tuple[int, int]] = deque([(start_r, start_c)])
+        while queue:
+            r, c = queue.popleft()
+            for dr, dc in neighbor_offsets:
+                nr, nc = r + dr, c + dc
+                if 0 <= nr < h and 0 <= nc < w and mask[nr, nc] and labels[nr, nc] == 0:
+                    labels[nr, nc] = current_label
+                    queue.append((nr, nc))
+
+    return labels, current_label
+
+
 class RoomScanner:
     """Manages RealSense D435i 3D room scans, sample digital twin generation, and scan persistence."""
 
@@ -360,6 +545,8 @@ class RoomScanner:
         self.scans_dir = Path(scans_dir)
         self.scans_dir.mkdir(parents=True, exist_ok=True)
         self.active_file = self.scans_dir / "active.json"
+        self._ingest_lock = threading.Lock()
+        self._ingest_sessions: dict[str, dict[str, Any]] = {}
 
     def get_camera_status(self) -> dict[str, Any]:
         """Probe Intel RealSense D435i hardware and optional CV libraries without crashing."""
@@ -588,6 +775,412 @@ class RoomScanner:
             },
             "scene": scene,
         }
+
+    def start_ingest_session(self, scan_name: str = "android_scan") -> dict[str, Any]:
+        """Start a thread-safe in-memory RGB-D keyframe ingest session (pure NumPy, no pyrealsense2/open3d)."""
+        clean_name = str(scan_name or "android_scan").strip() or "android_scan"
+        ingest_id = f"ing_{uuid.uuid4().hex[:12]}"
+        with self._ingest_lock:
+            self._ingest_sessions[ingest_id] = {
+                "ingest_id": ingest_id,
+                "scan_name": clean_name,
+                "created_at": _utc_now(),
+                "frame_count": 0,
+                "points_accumulated": 0,
+                "points_chunks": [],
+                "colors_chunks": [],
+            }
+        return {
+            "ok": True,
+            "ingest_id": ingest_id,
+            "scan_name": clean_name,
+        }
+
+    def add_ingest_frame(
+        self,
+        ingest_id: str,
+        width: int,
+        height: int,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        depth_scale: float,
+        depth_u16_b64: str,
+        rgb_b64: str,
+        pose_yaw_deg: float = 0.0,
+        pose_pitch_deg: float = 0.0,
+        pose_roll_deg: float = 0.0,
+        pose_xyz: Optional[list[float]] = None,
+    ) -> dict[str, Any]:
+        """Validate, back-project, IMU-rotate, and append one aligned RGB-D keyframe to an ingest session."""
+        sid = str(ingest_id or "").strip()
+        with self._ingest_lock:
+            if sid not in self._ingest_sessions:
+                return {
+                    "ok": False,
+                    "code": "unknown_ingest_session",
+                    "error": f"Unknown ingest session '{sid}'.",
+                }
+
+        if isinstance(width, bool) or isinstance(height, bool):
+            return {"ok": False, "code": "invalid_dimensions", "error": "width and height must be integers."}
+        try:
+            w = int(width)
+            h = int(height)
+        except (TypeError, ValueError):
+            return {"ok": False, "code": "invalid_dimensions", "error": "width and height must be integers."}
+
+        if w < 1 or h < 1 or w > 640 or h > 480:
+            return {
+                "ok": False,
+                "code": "invalid_dimensions",
+                "error": f"Frame dimensions {w}x{h} out of allowed bounds (1x1 to 640x480).",
+            }
+
+        try:
+            fx_f = float(fx)
+            fy_f = float(fy)
+            cx_f = float(cx)
+            cy_f = float(cy)
+            dscale_f = float(depth_scale)
+            yaw_f = float(pose_yaw_deg)
+            pitch_f = float(pose_pitch_deg)
+            roll_f = float(pose_roll_deg)
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "code": "invalid_intrinsics", "error": f"Invalid numeric parameter: {exc}"}
+
+        if not all(math.isfinite(v) for v in (fx_f, fy_f, cx_f, cy_f, dscale_f, yaw_f, pitch_f, roll_f)):
+            return {"ok": False, "code": "invalid_intrinsics", "error": "Intrinsics and pose values must be finite."}
+        if fx_f <= 0.0 or fy_f <= 0.0 or dscale_f <= 0.0:
+            return {"ok": False, "code": "invalid_intrinsics", "error": "fx, fy, and depth_scale must be > 0."}
+
+        if pose_xyz is None:
+            pose_vec = np.array([0.0, 1.15, 0.0], dtype=np.float32)
+        else:
+            if not isinstance(pose_xyz, (list, tuple)) or len(pose_xyz) < 3:
+                return {"ok": False, "code": "invalid_pose", "error": "pose_xyz must be a 3-element [x, y, z] list."}
+            try:
+                px, py, pz = float(pose_xyz[0]), float(pose_xyz[1]), float(pose_xyz[2])
+            except (TypeError, ValueError):
+                return {"ok": False, "code": "invalid_pose", "error": "pose_xyz elements must be numbers."}
+            if not all(math.isfinite(v) for v in (px, py, pz)):
+                return {"ok": False, "code": "invalid_pose", "error": "pose_xyz elements must be finite."}
+            pose_vec = np.array([px, py, pz], dtype=np.float32)
+
+        if not isinstance(depth_u16_b64, str) or not isinstance(rgb_b64, str):
+            return {"ok": False, "code": "invalid_payload", "error": "depth_u16_b64 and rgb_b64 must be base64 strings."}
+
+        try:
+            depth_bytes = base64.b64decode(re.sub(r"\s+", "", depth_u16_b64), validate=True)
+            rgb_bytes = base64.b64decode(re.sub(r"\s+", "", rgb_b64), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            return {"ok": False, "code": "invalid_base64", "error": f"Failed to decode base64 payload: {exc}"}
+
+        expected_depth_len = w * h * 2
+        expected_rgb_len = w * h * 3
+        if len(depth_bytes) != expected_depth_len:
+            return {
+                "ok": False,
+                "code": "invalid_payload_size",
+                "error": f"depth_u16 byte length {len(depth_bytes)} != expected {expected_depth_len} ({w}x{h}x2).",
+            }
+        if len(rgb_bytes) != expected_rgb_len:
+            return {
+                "ok": False,
+                "code": "invalid_payload_size",
+                "error": f"rgb byte length {len(rgb_bytes)} != expected {expected_rgb_len} ({w}x{h}x3).",
+            }
+
+        depth_u16 = np.frombuffer(depth_bytes, dtype="<u2").reshape((h, w))
+        rgb_u8 = np.frombuffer(rgb_bytes, dtype=np.uint8).reshape((h, w, 3))
+
+        z = depth_u16.astype(np.float32) * np.float32(dscale_f)
+        valid_mask = np.isfinite(z) & (z >= 0.25) & (z <= 4.5)
+        v_idx, u_idx = np.nonzero(valid_mask)
+
+        max_frame_pts = 2500
+        if v_idx.size > 0:
+            if v_idx.size > max_frame_pts:
+                pick = np.linspace(0, v_idx.size - 1, max_frame_pts, dtype=np.int64)
+                v_idx = v_idx[pick]
+                u_idx = u_idx[pick]
+
+            z_val = z[v_idx, u_idx]
+            x_cam = (u_idx.astype(np.float32) - np.float32(cx_f)) * z_val / np.float32(fx_f)
+            y_cam = -(v_idx.astype(np.float32) - np.float32(cy_f)) * z_val / np.float32(fy_f)
+            z_cam = -z_val
+            pts_cam = np.stack([x_cam, y_cam, z_cam], axis=1).astype(np.float32)
+            cols = (rgb_u8[v_idx, u_idx].astype(np.float32) / np.float32(255.0))
+
+            rot = _camera_rotation_matrix_yxz(yaw_f, pitch_f, roll_f)
+            pts_world = (pts_cam @ rot.T) + pose_vec[None, :]
+        else:
+            pts_world = np.zeros((0, 3), dtype=np.float32)
+            cols = np.zeros((0, 3), dtype=np.float32)
+
+        with self._ingest_lock:
+            session = self._ingest_sessions.get(sid)
+            if session is None:
+                return {
+                    "ok": False,
+                    "code": "unknown_ingest_session",
+                    "error": f"Ingest session '{sid}' was already finalized.",
+                }
+            if pts_world.shape[0] > 0:
+                session["points_chunks"].append(pts_world)
+                session["colors_chunks"].append(cols)
+                session["points_accumulated"] += int(pts_world.shape[0])
+            session["frame_count"] += 1
+            frame_count = int(session["frame_count"])
+            points_accumulated = int(session["points_accumulated"])
+
+        return {
+            "ok": True,
+            "ingest_id": sid,
+            "frame_count": frame_count,
+            "points_accumulated": points_accumulated,
+        }
+
+    def finish_ingest_session(self, ingest_id: str) -> dict[str, Any]:
+        """Finalize an Android D435i ingest session: voxel downsample, RANSAC floor level, detect objects & save artifacts."""
+        sid = str(ingest_id or "").strip()
+        with self._ingest_lock:
+            session = self._ingest_sessions.pop(sid, None)
+
+        if session is None:
+            return {
+                "ok": False,
+                "code": "unknown_ingest_session",
+                "error": f"Unknown ingest session '{sid}'.",
+            }
+
+        frame_count = int(session.get("frame_count", 0))
+        pts_chunks: list[np.ndarray] = session.get("points_chunks", [])
+        cols_chunks: list[np.ndarray] = session.get("colors_chunks", [])
+        scan_name = str(session.get("scan_name") or "android_scan")
+
+        if frame_count == 0 or not pts_chunks:
+            return {
+                "ok": False,
+                "code": "empty_ingest_session",
+                "error": "No valid depth frames or points were accumulated in this ingest session.",
+            }
+
+        raw_pts = np.vstack(pts_chunks).astype(np.float32)
+        raw_cols = np.vstack(cols_chunks).astype(np.float32)
+        if raw_pts.shape[0] == 0:
+            return {
+                "ok": False,
+                "code": "empty_ingest_session",
+                "error": "No valid depth points were accumulated in this ingest session.",
+            }
+
+        # 1. Pure-NumPy voxel grid downsampling (~0.04m voxel size, capped at 22,000 points)
+        pts_ds, cols_ds = _voxel_downsample_numpy(raw_pts, raw_cols, voxel_size=0.04, max_points=22000)
+
+        # 2. Pure-NumPy RANSAC floor plane estimation & leveling so floor sits at floor_y = 0.0
+        pts_leveled, floor_y = _ransac_level_floor_numpy(pts_ds, distance_threshold=0.045, num_iterations=250)
+
+        # 3. Build 2D occupancy grid (0.1m resolution, obstacle band 0.15m <= y <= 2.0m, 1-cell inflation)
+        resolution = 0.1
+        pad = 0.2
+        min_x = float(math.floor((float(pts_leveled[:, 0].min()) - pad) / resolution) * resolution)
+        max_x = float(math.ceil((float(pts_leveled[:, 0].max()) + pad) / resolution) * resolution)
+        min_z = float(math.floor((float(pts_leveled[:, 2].min()) - pad) / resolution) * resolution)
+        max_z = float(math.ceil((float(pts_leveled[:, 2].max()) + pad) / resolution) * resolution)
+
+        width = max(10, int(round((max_x - min_x) / resolution)))
+        height = max(10, int(round((max_z - min_z) / resolution)))
+
+        obs_mask = (pts_leveled[:, 1] >= floor_y + 0.15) & (pts_leveled[:, 1] <= floor_y + 2.0)
+        obs_pts = pts_leveled[obs_mask]
+
+        counts = np.zeros((height, width), dtype=np.int32)
+        obs_cols = np.zeros((0,), dtype=np.int32)
+        obs_rows = np.zeros((0,), dtype=np.int32)
+        if obs_pts.shape[0] > 0:
+            obs_cols = np.clip(np.floor((obs_pts[:, 0] - min_x) / resolution).astype(np.int32), 0, width - 1)
+            obs_rows = np.clip(np.floor((obs_pts[:, 2] - min_z) / resolution).astype(np.int32), 0, height - 1)
+            np.add.at(counts, (obs_rows, obs_cols), 1)
+
+        raw_obs_mask = (counts >= 3).astype(np.uint8)
+        if int(raw_obs_mask.sum()) == 0 and obs_pts.shape[0] > 0:
+            raw_obs_mask = (counts >= 1).astype(np.uint8)
+
+        occ_raw = raw_obs_mask.copy()
+        occ_raw[0, :] = 1
+        occ_raw[-1, :] = 1
+        occ_raw[:, 0] = 1
+        occ_raw[:, -1] = 1
+        inflated = _inflate_grid(occ_raw, radius_cells=1)
+
+        occupancy_grid: dict[str, Any] = {
+            "resolution": round(float(resolution), 4),
+            "origin_x": round(min_x, 4),
+            "origin_z": round(min_z, 4),
+            "width": width,
+            "height": height,
+            "floor_y": round(float(floor_y), 4),
+            "grid": inflated.tolist(),
+        }
+
+        # 4. Pure-NumPy 2D connected-components labeling on raw obstacle mask for 3D semantic clusters
+        labels_2d, num_components = _connected_components_2d(raw_obs_mask)
+        objects: list[dict[str, Any]] = []
+        label_counts: dict[str, int] = {}
+
+        if num_components > 0 and obs_pts.shape[0] > 0:
+            pt_labels = labels_2d[obs_rows, obs_cols]
+            for cid in range(1, num_components + 1):
+                c_pts = obs_pts[pt_labels == cid]
+                if c_pts.shape[0] < 12:
+                    continue
+
+                x0 = float(np.percentile(c_pts[:, 0], 2))
+                x1 = float(np.percentile(c_pts[:, 0], 98))
+                z0 = float(np.percentile(c_pts[:, 2], 2))
+                z1 = float(np.percentile(c_pts[:, 2], 98))
+                y_bot = float(np.percentile(c_pts[:, 1], 5))
+                y_top = float(np.percentile(c_pts[:, 1], 95))
+
+                y0 = floor_y if y_bot < floor_y + 0.35 else y_bot
+                y1 = max(y0 + 0.15, y_top)
+
+                dx = max(0.15, x1 - x0)
+                dy = max(0.15, y1 - y0)
+                dz = max(0.15, z1 - z0)
+                cx_obj = 0.5 * (x0 + x1)
+                cy_obj = 0.5 * (y0 + y1)
+                cz_obj = 0.5 * (z0 + z1)
+
+                footprint = dx * dz
+                long_side = max(dx, dz)
+                short_side = min(dx, dz)
+                top_frac = float(np.mean(c_pts[:, 1] >= y1 - 0.10))
+
+                if y1 >= 1.60 and long_side >= 2.2 and short_side <= 0.50:
+                    base_label = "wall"
+                    color = "#64748b"
+                elif y1 >= 1.35 and footprint >= 0.12:
+                    base_label = "tall_shelf"
+                    color = "#c084fc"
+                elif (0.52 <= y1 <= 1.10 and footprint >= 0.30 and long_side >= 0.70) or (
+                    0.58 <= y1 <= 1.00 and footprint >= 0.22 and top_frac >= 0.30
+                ):
+                    base_label = "desk_or_table"
+                    color = "#00f0ff"
+                elif 0.35 <= y1 <= 1.35 and footprint >= 0.16:
+                    base_label = "seating"
+                    color = "#60a5fa"
+                else:
+                    base_label = "room_object"
+                    color = "#38bdf8"
+
+                label_counts[base_label] = label_counts.get(base_label, 0) + 1
+                cnt = label_counts[base_label]
+                if base_label == "room_object":
+                    obj_name = f"room_object_{cnt}"
+                else:
+                    obj_name = base_label if cnt == 1 else f"{base_label}_{cnt}"
+
+                objects.append(
+                    {
+                        "id": f"obj_{len(objects) + 1}_{obj_name}",
+                        "name": obj_name,
+                        "label": base_label,
+                        "position": [round(cx_obj, 3), round(cy_obj, 3), round(cz_obj, 3)],
+                        "dimensions": [round(dx, 3), round(dy, 3), round(dz, 3)],
+                        "bbox_min": [round(x0, 3), round(y0, 3), round(z0, 3)],
+                        "bbox_max": [round(x1, 3), round(y1, 3), round(z1, 3)],
+                        "confidence": round(min(0.95, 0.65 + min(int(c_pts.shape[0]), 300) / 1000.0), 3),
+                        "color": color,
+                    }
+                )
+
+        # 5. Place virtual laptop on the best table-height cluster, or fallback to nearest open floor spot
+        table_candidates = [
+            obj for obj in objects
+            if obj["label"] == "desk_or_table"
+            or (obj["label"] != "wall" and 0.48 <= float(obj["bbox_max"][1]) <= 1.10 and float(obj["dimensions"][0]) * float(obj["dimensions"][2]) >= 0.25)
+        ]
+        if table_candidates:
+            def _table_score(obj: dict[str, Any]) -> float:
+                top_h = float(obj["bbox_max"][1])
+                area = float(obj["dimensions"][0]) * float(obj["dimensions"][2])
+                is_table_bonus = 2.0 if obj["label"] == "desk_or_table" else 0.0
+                return is_table_bonus + min(area, 2.0) - abs(top_h - 0.76) * 2.5
+
+            best_table = max(table_candidates, key=_table_score)
+            top_y = float(best_table["bbox_max"][1])
+            laptop_pose: dict[str, Any] = {
+                "position": [
+                    round(float(best_table["position"][0]), 3),
+                    round(top_y, 3),
+                    round(float(best_table["position"][2]), 3),
+                ],
+                "yaw": 0.0,
+                "placed_on": best_table["name"],
+            }
+        else:
+            c0, r0 = world_to_grid(0.0, -0.9, occupancy_grid)
+            free_cell = find_nearest_free(c0, r0, occupancy_grid["grid"], max_radius=max(width, height))
+            if free_cell is not None:
+                lx, lz = grid_to_world(free_cell[0], free_cell[1], occupancy_grid)
+            else:
+                lx, lz = 0.0, -0.9
+            laptop_pose = {
+                "position": [round(float(lx), 3), round(float(floor_y + 0.75), 3), round(float(lz), 3)],
+                "yaw": 0.0,
+                "placed_on": "open_floor",
+            }
+
+        lx, ly, lz = laptop_pose["position"]
+        objects.append(
+            {
+                "id": "obj_virtual_laptop",
+                "name": "laptop",
+                "label": "laptop",
+                "position": [round(lx, 3), round(ly + 0.11, 3), round(lz, 3)],
+                "dimensions": [0.36, 0.22, 0.25],
+                "bbox_min": [round(lx - 0.18, 3), round(ly, 3), round(lz - 0.125, 3)],
+                "bbox_max": [round(lx + 0.18, 3), round(ly + 0.22, 3), round(lz + 0.125, 3)],
+                "confidence": 1.0,
+                "color": "#8b5cf6",
+            }
+        )
+
+        # Ensure default avatar spawn sits on a walkable open cell near the scanner origin
+        ac0, ar0 = world_to_grid(0.0, 0.0, occupancy_grid)
+        avatar_cell = find_nearest_free(ac0, ar0, occupancy_grid["grid"], max_radius=max(width, height))
+        if avatar_cell is not None:
+            ax, az = grid_to_world(avatar_cell[0], avatar_cell[1], occupancy_grid)
+        else:
+            ax, az = 0.0, 0.0
+        default_avatar_pose = {"position": [round(float(ax), 3), round(float(floor_y), 3), round(float(az), 3)], "yaw": 0.0}
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        base_id = f"{_sanitize_scan_id(scan_name)}_{stamp}"
+        scan_id = base_id
+        if (self.scans_dir / scan_id).exists():
+            scan_id = f"{base_id}_{uuid.uuid4().hex[:4]}"
+
+        saved = self._save_scan_artifacts(
+            scan_id=scan_id,
+            name=scan_name,
+            source="android_d435i",
+            points=pts_leveled,
+            colors=cols_ds,
+            objects=objects,
+            occupancy_grid=occupancy_grid,
+            laptop_pose=laptop_pose,
+            default_avatar_pose=default_avatar_pose,
+            floor_y=floor_y,
+            max_web_points=22000,
+        )
+        saved["frame_count"] = frame_count
+        saved["ingest_id"] = sid
+        return saved
 
     def scan_realsense(
         self,

@@ -81,6 +81,26 @@ ROOMTWIN_PORT=8090 ./start.sh
 
 ---
 
+## Android D435i Companion APK
+
+Scan a room straight from your Android phone (arm64-v8a) with an **Intel RealSense D435i**—streaming aligned 160×120 RGB-D + live phone IMU orientation directly into RoomTwin Agent running locally in **NetHunter / Termux** (`http://127.0.0.1:8090`, no `pyrealsense2` or `open3d` required) or over Wi-Fi to your **ROG Strix G16**:
+
+1. **Download `RoomTwin-Scanner-arm64.apk`**:
+   - Grab the latest APK from **GitHub Releases** (`android-scanner-latest`) or from the **Build RoomTwin Android D435i Scanner APK** GitHub Actions workflow artifact, then sideload it onto your Android phone.
+2. **Start RoomTwin Agent**:
+   - On the same phone (NetHunter / Termux):
+     ```bash
+     cd /path/to/roomtwin-agent
+     ./start.sh
+     ```
+   - Or on a PC/laptop on the same Wi-Fi LAN (`ROOMTWIN_HOST=0.0.0.0 ./start.sh` or `start.ps1`) and enter `http://<LAN-IP>:8090` in the app's top URL bar.
+3. **Connect & Map**:
+   - Plug your **Intel RealSense D435i** into the phone via USB-C (**powered USB-C hub recommended** for stable USB power) and grant USB/Camera permission when prompted.
+   - Verify the top badge turns green (`D435i LIVE · 15 FPS`), tap **Start Mapping**, and slowly pan around the room (keyframes stream every ~800 ms, or tap **Snap Frame** manually).
+   - Tap **Finish & Build 3D Map** to run pure-NumPy RANSAC floor leveling, obstacle clustering, and 2D occupancy grid generation—then tap **Open RoomTwin 3D** to explore the newly scanned room immediately.
+
+---
+
 ## Running Automated Tests
 
 ```bash
