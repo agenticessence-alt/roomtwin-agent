@@ -5,6 +5,8 @@
   const SESSION_KEY = 'roomtwin_session_id';
   const VOICE_PREF_KEY = 'roomtwin_tts_voice';
   const VOICE_ENABLED_KEY = 'roomtwin_tts_enabled';
+  const SUBTITLE_AUTOFADE_MS = 6000;
+  const NON_CHAT_MODEL_RE = /(-tts|\btts\b|embedding|imagen|veo|whisper|audio-|dall-e|speech|transcribe|moderation|lyria)/i;
 
   const DEFAULT_PROVIDERS = {
     gemini: {
@@ -151,12 +153,19 @@
       };
       this.activePersona = 'swarm';
       this.selectedProviderPreset = 'gemini';
+      this.renderMode = 'architectural';
+      this.cleanView = false;
       this._fetchedModelsByProvider = {};
       this.scannerStatus = null;
       this.currentScene = null;
       this.scans = [];
       this.busy = false;
       this.spaceHoldActive = false;
+      this._subtitleFadeTimer = null;
+      this._subtitleHideTimer = null;
+      this._isSpeaking = false;
+      this._isListening = false;
+
       this.laptopState = {
         open: false,
         expanded: false,
@@ -178,7 +187,6 @@
       this._cacheDom();
       this._bindUI();
       this._initSubsystems();
-      this._applyResponsiveDefaults();
       this._boot();
     }
 
@@ -196,14 +204,28 @@
         wsPill: $('ws-status-pill'),
         wsText: $('ws-status-text'),
 
+        btnToggleTools: $('btn-toggle-tools'),
+        btnCleanView: $('btn-clean-view'),
+        btnExitCleanView: $('btn-exit-clean-view'),
+        btnOpenSettings: $('btn-open-settings'),
+
+        toolsBackdrop: $('tools-backdrop'),
+        toolsDrawer: $('tools-drawer'),
+        btnCloseTools: $('btn-close-tools'),
+        drawerD435iBtn: $('drawer-d435i-btn'),
+        drawerD435iStatus: $('drawer-d435i-status'),
+        drawerLlmBtn: $('drawer-llm-btn'),
+        drawerLlmStatus: $('drawer-llm-status'),
+        renderModeGroup: $('render-mode-group'),
+
         btnScanRoom: $('btn-scan-room'),
         btnSampleRoom: $('btn-sample-room'),
+        btnRedetectObjects: $('btn-redetect-objects'),
         savedScansSelect: $('saved-scans-select'),
         btnUploadRoom: $('btn-upload-room'),
         roomFileInput: $('room-file-input'),
         btnPlaceLaptop: $('btn-place-laptop'),
         btnToggleGrid: $('btn-toggle-grid'),
-        btnOpenSettings: $('btn-open-settings'),
 
         bannerNoCamera: $('banner-no-camera'),
         bannerNoCameraMsg: $('banner-no-camera-msg'),
@@ -216,9 +238,6 @@
         btnCancelPlaceLaptop: $('btn-cancel-place-laptop'),
 
         cameraBar: $('camera-preset-bar'),
-        sidePanel: $('side-panel'),
-        btnToggleFeed: $('btn-toggle-feed'),
-        btnReopenFeed: $('btn-reopen-feed'),
         sceneMetaBadge: $('scene-meta-badge'),
         teleAvatarPose: $('tele-avatar-pose'),
         teleLastPath: $('tele-last-path'),
@@ -252,6 +271,8 @@
         subtitleRole: $('subtitle-role'),
         subtitleText: $('subtitle-text'),
         btnStopTts: $('btn-stop-tts'),
+        btnPersonaCycle: $('btn-persona-cycle'),
+        personaChipName: $('persona-chip-name'),
         personaSwitcher: $('persona-switcher'),
         personaTagline: $('persona-tagline'),
 
@@ -279,6 +300,9 @@
         cfgModelSuggestions: $('cfg-model-suggestions'),
         cfgModelHint: $('cfg-model-hint'),
         btnFetchModels: $('btn-fetch-models'),
+        cfgModelWarning: $('cfg-model-warning'),
+        cfgModelWarningText: $('cfg-model-warning-text'),
+        btnFixNonchatModel: $('btn-fix-nonchat-model'),
         cfgAdvancedDetails: $('cfg-advanced-details'),
         cfgAdvancedPreview: $('cfg-advanced-preview'),
         cfgMaxSteps: $('cfg-max-steps'),
@@ -306,7 +330,7 @@
           onCameraModeChange: (mode) => this._highlightCameraPreset(mode),
           onPlaceLaptop: (pose) => this._persistLaptopPlacement(pose),
           onAvatarPoseChange: (pose) => {
-            if (pose && Array.isArray(pose.position)) {
+            if (pose && Array.isArray(pose.position) && this.el.teleAvatarPose) {
               this.el.teleAvatarPose.textContent =
                 pose.position[0].toFixed(2) + ', ' + pose.position[2].toFixed(2) + 'm';
             }
@@ -315,10 +339,14 @@
             if (obj && (obj.name || obj.label)) {
               const name = obj.name || obj.label;
               if (this.scene) this.scene.highlightObject(obj.id || name, obj);
-              this.toast('Selected ' + name + ' — click its chip or ask agent to inspect it.');
+              this.toast('Selected ' + name + ' — ask agent to walk & inspect it.');
             }
           }
         });
+
+        if (this.scene && typeof this.scene.setRenderMode === 'function') {
+          this.scene.setRenderMode(this.renderMode);
+        }
 
         if (this.scene && this.scene.webglAvailable === false) {
           this.toast('2D Tactical Map active (WebGL unavailable in this browser)');
@@ -339,21 +367,33 @@
         this.voice = new global.RoomTwinVoice({
           onTranscript: (text, isFinal) => {
             this.el.promptInput.value = text;
-            this._showSubtitle('YOU (VOICE)', text, true);
+            this._showSubtitle('YOU (VOICE)', text, true, { autoFade: !this._isListening });
             if (isFinal && text.trim()) {
               this.sendChat(text.trim());
             }
           },
           onListeningChange: (listening) => {
+            this._isListening = Boolean(listening);
             this.el.btnPtt.classList.toggle('listening', listening);
-            this.el.pttLabel.textContent = listening ? 'LISTENING' : 'PTT';
+            if (this.el.pttLabel) {
+              this.el.pttLabel.textContent = listening ? 'LISTENING' : 'PTT';
+            }
             if (listening) {
-              this._showSubtitle('MIC LIVE', 'Listening... speak your command', true);
+              this._showSubtitle('MIC LIVE', 'Listening... speak your command', true, { autoFade: false });
+            } else if (!this._isSpeaking) {
+              this._scheduleSubtitleFade();
             }
           },
           onSpeakingChange: (speaking) => {
+            this._isSpeaking = Boolean(speaking);
             this.el.subtitleVoiceBars.classList.toggle('active', speaking);
             this.el.btnStopTts.classList.toggle('hidden', !speaking);
+            if (speaking) {
+              this._clearSubtitleTimers();
+              this.el.subtitleBar.classList.remove('fading');
+            } else if (!this._isListening) {
+              this._scheduleSubtitleFade();
+            }
           },
           onAmplitude: (amp) => {
             if (this.scene) this.scene.setMouthAmplitude(amp);
@@ -379,22 +419,54 @@
       }
     }
 
-    _applyResponsiveDefaults() {
-      if (global.innerWidth < 900 && this.el.sidePanel && this.el.btnReopenFeed) {
-        this.el.sidePanel.classList.add('collapsed');
-        this.el.btnReopenFeed.classList.remove('hidden');
-      }
-    }
-
     _bindUI() {
-      // Top bar buttons
+      // Top bar 3 compact controls + status dots
+      this.el.btnToggleTools.addEventListener('click', () => this._toggleToolsDrawer());
+      this.el.btnCloseTools.addEventListener('click', () => this._closeToolsDrawer());
+      this.el.toolsBackdrop.addEventListener('click', () => this._closeToolsDrawer());
+
+      this.el.btnCleanView.addEventListener('click', () => this._setCleanView(true));
+      this.el.btnExitCleanView.addEventListener('click', () => this._setCleanView(false));
+
+      this.el.btnOpenSettings.addEventListener('click', () => this._openSettings());
+      this.el.btnCloseSettings.addEventListener('click', () => this._closeSettings());
+      this.el.settingsBackdrop.addEventListener('click', () => this._closeSettings());
+
+      this.el.d435iPill.addEventListener('click', () => {
+        this._openToolsDrawer();
+        this._fetchScannerStatus(true);
+      });
+      this.el.llmPill.addEventListener('click', () => this._openSettings());
+
+      if (this.el.drawerD435iBtn) {
+        this.el.drawerD435iBtn.addEventListener('click', () => this._fetchScannerStatus(true));
+      }
+      if (this.el.drawerLlmBtn) {
+        this.el.drawerLlmBtn.addEventListener('click', () => {
+          this._closeToolsDrawer();
+          this._openSettings();
+        });
+      }
+
+      // 3D Render Mode Segmented Control
+      if (this.el.renderModeGroup) {
+        this.el.renderModeGroup.querySelectorAll('.seg-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const mode = btn.getAttribute('data-render-mode');
+            if (mode) this._setRenderMode(mode);
+          });
+        });
+      }
+
+      // Room & Scan controls inside Tools Drawer
       this.el.btnScanRoom.addEventListener('click', () => this._triggerRealSenseScan());
       this.el.btnSampleRoom.addEventListener('click', () => this._triggerSampleRoom());
+      if (this.el.btnRedetectObjects) {
+        this.el.btnRedetectObjects.addEventListener('click', () => this._redetectRoomObjects());
+      }
       this.el.btnBannerSample.addEventListener('click', () => this._triggerSampleRoom());
       this.el.btnBannerSettings.addEventListener('click', () => this._openSettings());
       this.el.btnBannerDemo.addEventListener('click', () => this._enableDemoModeQuick());
-      this.el.d435iPill.addEventListener('click', () => this._fetchScannerStatus(true));
-      this.el.llmPill.addEventListener('click', () => this._openSettings());
 
       this.el.savedScansSelect.addEventListener('change', (e) => {
         const id = e.target.value;
@@ -412,7 +484,11 @@
         });
       }
 
-      this.el.btnPlaceLaptop.addEventListener('click', () => this._togglePlaceLaptop());
+      this.el.btnPlaceLaptop.addEventListener('click', () => {
+        const next = !(this.scene && this.scene.placementMode);
+        this._setPlaceLaptop(next);
+        if (next) this._closeToolsDrawer();
+      });
       this.el.btnCancelPlaceLaptop.addEventListener('click', () => this._setPlaceLaptop(false));
 
       this.el.btnToggleGrid.addEventListener('click', () => {
@@ -420,6 +496,10 @@
         const next = !this.scene.gridVisible;
         this.scene.setGridOverlayVisible(next);
         this.el.btnToggleGrid.classList.toggle('active', next);
+      });
+
+      this.el.btnClearFeed.addEventListener('click', () => {
+        this.el.actionFeed.innerHTML = '';
       });
 
       // Dismiss alert banners
@@ -437,19 +517,6 @@
           const mode = btn.getAttribute('data-camera');
           if (this.scene) this.scene.setCameraMode(mode);
         });
-      });
-
-      // Collapsible Action Feed
-      this.el.btnToggleFeed.addEventListener('click', () => {
-        this.el.sidePanel.classList.add('collapsed');
-        this.el.btnReopenFeed.classList.remove('hidden');
-      });
-      this.el.btnReopenFeed.addEventListener('click', () => {
-        this.el.sidePanel.classList.remove('collapsed');
-        this.el.btnReopenFeed.classList.add('hidden');
-      });
-      this.el.btnClearFeed.addEventListener('click', () => {
-        this.el.actionFeed.innerHTML = '';
       });
 
       // Laptop Browser Overlay
@@ -481,12 +548,45 @@
         this.sendChat('Open the laptop and browse ' + q);
       });
 
+      // Persona Chip & Floating Popover
+      if (this.el.btnPersonaCycle) {
+        this.el.btnPersonaCycle.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this._togglePersonaPopover();
+        });
+      }
+
+      if (this.el.personaSwitcher) {
+        this.el.personaSwitcher.querySelectorAll('.persona-pill').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const personaId = btn.getAttribute('data-persona');
+            if (personaId) this._selectPersona(personaId);
+            this._setPersonaPopoverOpen(false);
+          });
+        });
+      }
+
+      // Close persona popover on outside click
+      document.addEventListener('click', (e) => {
+        if (
+          this.el.personaSwitcher &&
+          !this.el.personaSwitcher.classList.contains('hidden') &&
+          !this.el.personaSwitcher.contains(e.target) &&
+          this.el.btnPersonaCycle &&
+          !this.el.btnPersonaCycle.contains(e.target)
+        ) {
+          this._setPersonaPopoverOpen(false);
+        }
+      });
+
       // Prompt & PTT
       this.el.promptForm.addEventListener('submit', (e) => {
         e.preventDefault();
         const text = this.el.promptInput.value.trim();
         if (!text) return;
         this.el.promptInput.value = '';
+        this._setPersonaPopoverOpen(false);
         this.sendChat(text);
       });
 
@@ -497,15 +597,24 @@
           this.toast('Voice recognition is unavailable in this browser.', 'amber');
         }
       });
+
       this.el.btnStopTts.addEventListener('click', () => {
         if (this.voice) this.voice.stopSpeaking();
       });
 
-      // Keyboard shortcuts: Escape cancels placement/drawer, Hold Spacebar for PTT when not typing
+      // Keyboard shortcuts
       window.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
+          if (this.cleanView) {
+            this._setCleanView(false);
+            return;
+          }
           if (this.scene && this.scene.placementMode) this._setPlaceLaptop(false);
           if (this.el.settingsDrawer.classList.contains('open')) this._closeSettings();
+          if (this.el.toolsDrawer.classList.contains('open')) this._closeToolsDrawer();
+          if (this.el.personaSwitcher && !this.el.personaSwitcher.classList.contains('hidden')) {
+            this._setPersonaPopoverOpen(false);
+          }
           return;
         }
         const tag = (e.target && e.target.tagName || '').toLowerCase();
@@ -525,16 +634,6 @@
         }
       });
 
-      // Cyberdeck Persona Switcher
-      if (this.el.personaSwitcher) {
-        this.el.personaSwitcher.querySelectorAll('.persona-pill').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            const personaId = btn.getAttribute('data-persona');
-            if (personaId) this._selectPersona(personaId);
-          });
-        });
-      }
-
       // 1-Tap BYOK Provider Presets & Fetch Models
       if (this.el.providerPresetGrid) {
         this.el.providerPresetGrid.querySelectorAll('.provider-preset-btn').forEach((btn) => {
@@ -547,6 +646,20 @@
 
       if (this.el.btnFetchModels) {
         this.el.btnFetchModels.addEventListener('click', () => this._fetchRemoteModels());
+      }
+
+      if (this.el.cfgModelName) {
+        this.el.cfgModelName.addEventListener('input', () => this._checkNonChatModelWarning());
+        this.el.cfgModelName.addEventListener('change', () => this._checkNonChatModelWarning());
+      }
+
+      if (this.el.btnFixNonchatModel) {
+        this.el.btnFixNonchatModel.addEventListener('click', () => {
+          const rec = this._getRecommendedChatModel();
+          this.el.cfgModelName.value = rec;
+          this._checkNonChatModelWarning();
+          this.toast('Switched model to ' + rec + '.', 'ok');
+        });
       }
 
       if (this.el.cfgMode) {
@@ -574,10 +687,7 @@
         });
       }
 
-      // Settings Drawer
-      this.el.btnOpenSettings.addEventListener('click', () => this._openSettings());
-      this.el.btnCloseSettings.addEventListener('click', () => this._closeSettings());
-      this.el.settingsBackdrop.addEventListener('click', () => this._closeSettings());
+      // Settings Drawer form actions
       this.el.btnTestConfig.addEventListener('click', () => this._testConfigConnection());
       this.el.btnClearKey.addEventListener('click', () => this._clearApiKey());
       this.el.settingsForm.addEventListener('submit', (e) => {
@@ -600,6 +710,7 @@
     async _boot() {
       this._connectWebSocket();
       this._applyPersonaUI(this.activePersona);
+      this._setRenderMode(this.renderMode, { silent: true });
       this._selectProviderPreset(this.selectedProviderPreset, { applyFields: false });
 
       await Promise.all([
@@ -611,10 +722,83 @@
         this._fetchCurrentScene()
       ]);
 
-      // Probe LLM status unobtrusively if not in demo mode so status pill is accurate
       if (this.config && !this.config.demo_mode) {
         this._probeLlmStatus();
       }
+    }
+
+    // ---- Drawers, Clean View, Render Mode & Persona Popover ----
+
+    _setCleanView(enabled) {
+      this.cleanView = Boolean(enabled);
+      if (this.cleanView) {
+        this._closeToolsDrawer();
+        this._closeSettings();
+        this._setPersonaPopoverOpen(false);
+      }
+      document.body.classList.toggle('clean-view', this.cleanView);
+    }
+
+    _openToolsDrawer() {
+      this._closeSettings();
+      this._setPersonaPopoverOpen(false);
+      this.el.toolsBackdrop.classList.remove('hidden');
+      this.el.toolsDrawer.classList.add('open');
+      this.el.toolsDrawer.setAttribute('aria-hidden', 'false');
+      this.el.btnToggleTools.classList.add('active');
+      this.el.btnToggleTools.setAttribute('aria-expanded', 'true');
+    }
+
+    _closeToolsDrawer() {
+      this.el.toolsBackdrop.classList.add('hidden');
+      this.el.toolsDrawer.classList.remove('open');
+      this.el.toolsDrawer.setAttribute('aria-hidden', 'true');
+      this.el.btnToggleTools.classList.remove('active');
+      this.el.btnToggleTools.setAttribute('aria-expanded', 'false');
+    }
+
+    _toggleToolsDrawer() {
+      if (this.el.toolsDrawer.classList.contains('open')) {
+        this._closeToolsDrawer();
+      } else {
+        this._openToolsDrawer();
+      }
+    }
+
+    _setRenderMode(mode, options) {
+      const valid = ['architectural', 'hybrid', 'points'];
+      const clean = valid.includes(mode) ? mode : 'architectural';
+      this.renderMode = clean;
+
+      if (this.el.renderModeGroup) {
+        this.el.renderModeGroup.querySelectorAll('.seg-btn').forEach((btn) => {
+          const isMatch = btn.getAttribute('data-render-mode') === clean;
+          btn.classList.toggle('active', isMatch);
+          btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+        });
+      }
+
+      if (this.scene && typeof this.scene.setRenderMode === 'function') {
+        this.scene.setRenderMode(clean);
+      }
+
+      if (!options || !options.silent) {
+        const labels = { architectural: '3D Room', hybrid: 'Hybrid', points: 'Raw Points' };
+        this.toast('View Mode: ' + (labels[clean] || clean));
+      }
+    }
+
+    _setPersonaPopoverOpen(open) {
+      if (!this.el.personaSwitcher || !this.el.btnPersonaCycle) return;
+      const isOpen = Boolean(open);
+      this.el.personaSwitcher.classList.toggle('hidden', !isOpen);
+      this.el.btnPersonaCycle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    }
+
+    _togglePersonaPopover() {
+      if (!this.el.personaSwitcher) return;
+      const currentlyHidden = this.el.personaSwitcher.classList.contains('hidden');
+      this._setPersonaPopoverOpen(currentlyHidden);
     }
 
     // ---- HTTP Helpers ----
@@ -700,11 +884,20 @@
           const isMatch = btn.getAttribute('data-persona') === id;
           btn.classList.toggle('active', isMatch);
           btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+          btn.setAttribute('aria-checked', isMatch ? 'true' : 'false');
         });
+      }
+
+      if (this.el.personaChipName) {
+        this.el.personaChipName.textContent = meta.short || meta.name || 'Swarm';
       }
 
       if (this.el.personaTagline) {
         this.el.personaTagline.textContent = meta.tagline || meta.name || '';
+      }
+
+      if (this.el.promptInput) {
+        this.el.promptInput.placeholder = 'Ask ' + (meta.short || 'Swarm') + '...';
       }
 
       const color = meta.color || '#00f0ff';
@@ -721,6 +914,9 @@
 
       if (this.scene && typeof this.scene.setPersonaColor === 'function') {
         this.scene.setPersonaColor(color);
+      }
+      if (this.scene && typeof this.scene.setPersonaLabel === 'function') {
+        this.scene.setPersonaLabel(meta.name || meta.short || 'RoomTwin Swarm');
       }
     }
 
@@ -746,6 +942,8 @@
       }
     }
 
+    // ---- BYOK Provider Presets & Smart Non-Chat Model Guard ----
+
     _getProviderPreset(presetId) {
       const id = String(presetId || 'gemini').toLowerCase();
       return (
@@ -753,6 +951,34 @@
         DEFAULT_PROVIDERS[id] ||
         DEFAULT_PROVIDERS.custom
       );
+    }
+
+    _getRecommendedChatModel() {
+      const preset = this._getProviderPreset(this.selectedProviderPreset);
+      if (preset && preset.default_model && !NON_CHAT_MODEL_RE.test(preset.default_model)) {
+        return preset.default_model;
+      }
+      return 'gemini-2.5-flash';
+    }
+
+    _checkNonChatModelWarning() {
+      if (!this.el.cfgModelName || !this.el.cfgModelWarning) return false;
+      const val = this.el.cfgModelName.value.trim();
+      const isNonChat = Boolean(val) && NON_CHAT_MODEL_RE.test(val);
+      if (!isNonChat) {
+        this.el.cfgModelWarning.classList.add('hidden');
+        return false;
+      }
+      const rec = this._getRecommendedChatModel();
+      if (this.el.cfgModelWarningText) {
+        this.el.cfgModelWarningText.textContent =
+          '"' + val + '" looks like a TTS/media model and won\'t work for agent chat — click to switch to ' + rec + '.';
+      }
+      if (this.el.btnFixNonchatModel) {
+        this.el.btnFixNonchatModel.textContent = 'Switch to ' + rec;
+      }
+      this.el.cfgModelWarning.classList.remove('hidden');
+      return true;
     }
 
     _matchProviderPresetByUrl(baseUrl) {
@@ -851,10 +1077,11 @@
       this._populateModelSuggestions(
         combinedModels,
         fetched.length > 0
-          ? (combinedModels.length + ' models available')
+          ? (combinedModels.length + ' chat models available')
           : (combinedModels.length > 0 ? (combinedModels.length + ' popular models') : 'Enter any model ID or click Fetch Models')
       );
       this._updateAdvancedPreview();
+      this._checkNonChatModelWarning();
     }
 
     _mergeModelLists(primary, secondary) {
@@ -925,19 +1152,20 @@
         });
         const d = res.data || {};
         const rawList = Array.isArray(d.models) ? d.models : (Array.isArray(d.data) ? d.data : []);
-        const fetchedIds = this._mergeModelLists(rawList, []);
+        const fetchedIds = this._mergeModelLists(rawList, []).filter((m) => !NON_CHAT_MODEL_RE.test(m));
 
         if (res.ok && d.ok !== false && fetchedIds.length > 0) {
           const preset = this._getProviderPreset(this.selectedProviderPreset);
           this._fetchedModelsByProvider[this.selectedProviderPreset] = fetchedIds;
           const combined = this._mergeModelLists(fetchedIds, preset.models || []);
-          this._populateModelSuggestions(combined, 'Fetched ' + fetchedIds.length + ' live models');
-          if (!this.el.cfgModelName.value.trim()) {
+          this._populateModelSuggestions(combined, 'Fetched ' + fetchedIds.length + ' chat models');
+          if (!this.el.cfgModelName.value.trim() || NON_CHAT_MODEL_RE.test(this.el.cfgModelName.value.trim())) {
             this.el.cfgModelName.value = fetchedIds[0];
+            this._checkNonChatModelWarning();
           }
-          this.toast('Loaded ' + fetchedIds.length + ' models from ' + (preset.label || 'provider') + '.', 'ok');
+          this.toast('Loaded ' + fetchedIds.length + ' chat models from ' + (preset.label || 'provider') + '.', 'ok');
         } else {
-          const errMsg = d.message || d.detail || d.error || 'No models returned by provider.';
+          const errMsg = d.message || d.detail || d.error || 'No chat models returned by provider.';
           if (this.el.cfgModelHint) {
             this.el.cfgModelHint.textContent = errMsg;
           }
@@ -982,9 +1210,17 @@
           }
         }
       } catch (_e) {
-        this.el.d435iPill.classList.remove('status-ok', 'status-warn', 'status-err', 'status-unknown');
-        this.el.d435iPill.classList.add('status-err');
-        this.el.d435iText.textContent = 'Error';
+        this._setD435iStatus('err', 'Error');
+      }
+    }
+
+    _setD435iStatus(state, label) {
+      this.el.d435iPill.classList.remove('status-ok', 'status-warn', 'status-err', 'status-unknown');
+      this.el.d435iPill.classList.add('status-' + state);
+      this.el.d435iText.textContent = label;
+      this.el.d435iPill.title = 'D435i: ' + label + ' (tap for Room & Tools)';
+      if (this.el.drawerD435iStatus) {
+        this.el.drawerD435iStatus.textContent = label;
       }
     }
 
@@ -1008,25 +1244,21 @@
         return;
       }
 
-      this.el.d435iPill.classList.remove('status-ok', 'status-warn', 'status-err', 'status-unknown');
       if (connected) {
-        this.el.d435iPill.classList.add('status-ok');
-        this.el.d435iText.textContent = st.device_name || 'Connected';
+        this._setD435iStatus('ok', st.device_name || 'Connected');
         this.el.bannerNoCamera.classList.add('hidden');
       } else if (activeSource === 'android_d435i') {
-        this.el.d435iPill.classList.add('status-ok');
-        this.el.d435iText.textContent = 'Android Scan Active';
+        this._setD435iStatus('ok', 'Android Scan');
         this.el.bannerNoCamera.classList.add('hidden');
       } else if (this._isRealScanSource(activeSource)) {
-        this.el.d435iPill.classList.add('status-ok');
-        this.el.d435iText.textContent = '3D Scan Active';
+        this._setD435iStatus('ok', '3D Scan Active');
+        this.el.bannerNoCamera.classList.add('hidden');
+      } else if (activeSource === 'sample_room') {
+        this._setD435iStatus('warn', 'Sample Active');
         this.el.bannerNoCamera.classList.add('hidden');
       } else {
-        this.el.d435iPill.classList.add('status-warn');
-        this.el.d435iText.textContent = 'Not Detected';
-        const detail = st.detail || 'Intel RealSense D435i not detected on USB 3.0.';
-        this.el.bannerNoCameraMsg.textContent =
-          detail + ' Load the deterministic 3D Sample Studio Room to explore immediately.';
+        this._setD435iStatus('warn', 'Not Detected');
+        this.el.bannerNoCameraMsg.textContent = 'No USB D435i detected — load a saved scan or Sample Room.';
         this.el.bannerNoCamera.classList.remove('hidden');
       }
     }
@@ -1044,7 +1276,6 @@
       this.config = cfg;
       this.el.cfgMode.value = cfg.mode || 'openai_compatible';
       this.el.cfgBaseUrl.value = cfg.base_url || '';
-      // NEVER prefill raw API key
       this.el.cfgApiKey.value = '';
       if (cfg.api_key_set) {
         this.el.cfgApiKeyStatus.textContent = 'Set (' + (cfg.api_key_masked || '••••') + ')';
@@ -1065,6 +1296,7 @@
         this.el.cfgAdvancedDetails.open = true;
       }
       this._updateAdvancedPreview();
+      this._checkNonChatModelWarning();
 
       if (cfg.persona) {
         this._applyPersonaUI(cfg.persona);
@@ -1088,7 +1320,7 @@
           this.el.bannerLlmError.classList.add('hidden');
         } else {
           this._setLlmPill('err', 'Unreachable');
-          this._showLlmErrorBanner(d.message || d.detail || d.error || 'Configured LLM endpoint is unreachable.');
+          this._showLlmErrorBanner(d.message || d.detail || d.error || 'LLM unreachable.');
         }
       } catch (_e) {
         this._setLlmPill('err', 'Unreachable');
@@ -1099,11 +1331,14 @@
       this.el.llmPill.classList.remove('status-ok', 'status-warn', 'status-err', 'status-unknown');
       this.el.llmPill.classList.add('status-' + state);
       this.el.llmText.textContent = text;
+      this.el.llmPill.title = 'LLM: ' + text + ' (tap for Settings)';
+      if (this.el.drawerLlmStatus) {
+        this.el.drawerLlmStatus.textContent = text;
+      }
     }
 
     _showLlmErrorBanner(msg) {
-      this.el.bannerLlmErrorMsg.textContent =
-        msg + ' Open Settings to fix your endpoint/API key, or enable Demo Mode for offline room tools.';
+      this.el.bannerLlmErrorMsg.textContent = String(msg || 'LLM endpoint unreachable.');
       this.el.bannerLlmError.classList.remove('hidden');
     }
 
@@ -1155,12 +1390,23 @@
 
     _applyLoadedScene(sceneObj) {
       this.currentScene = sceneObj;
-      if (this.scene) this.scene.loadScene(sceneObj);
+      if (this.scene) {
+        this.scene.loadScene(sceneObj);
+        if (typeof this.scene.setRenderMode === 'function') {
+          this.scene.setRenderMode(this.renderMode);
+        }
+        const meta = this._getPersonaMeta(this.activePersona);
+        if (typeof this.scene.setPersonaColor === 'function') {
+          this.scene.setPersonaColor(meta.color || '#00f0ff');
+        }
+        if (typeof this.scene.setPersonaLabel === 'function') {
+          this.scene.setPersonaLabel(meta.name || 'RoomTwin Swarm');
+        }
+      }
 
       const scanName = sceneObj.scan_id || sceneObj.name || 'Active Scan';
       this.el.sceneMetaBadge.textContent = scanName;
 
-      // Sync dropdown selection
       if (sceneObj.scan_id) {
         this.el.savedScansSelect.value = sceneObj.scan_id;
       }
@@ -1172,11 +1418,9 @@
 
       this.el.teleObjectCount.textContent = String(objectsList.length);
       this._renderRoomObjectChips(objectsList);
-
-      // Update camera status badge / hide no-camera warning when a real scan (e.g. android_d435i) is active
       this._syncCameraStatusUI();
 
-      // Show laptop dock pill once a scene with a virtual laptop exists
+      // Show subtle laptop dock pill once a scene is loaded
       this.el.laptopDockPill.classList.remove('hidden');
     }
 
@@ -1206,7 +1450,6 @@
 
       const matchedLaptopObj = objects.find(isLaptopObject);
 
-      // Quick Virtual Laptop browse chip (deduplicated against any 'laptop' object entry)
       const lapChip = document.createElement('button');
       lapChip.type = 'button';
       lapChip.className = 'obj-chip obj-chip-laptop';
@@ -1215,6 +1458,7 @@
         : 'laptop';
       lapChip.innerHTML = '<span>Virtual Laptop</span><span class="obj-chip-dist">Browse</span>';
       lapChip.addEventListener('click', () => {
+        this._closeToolsDrawer();
         this.sendChat('Walk to the laptop, open it, and search Intel RealSense D435i spatial AI');
       });
       wrap.appendChild(lapChip);
@@ -1233,13 +1477,14 @@
           (distText ? '<span class="obj-chip-dist">' + escapeHtml(distText) + '</span>' : '');
 
         btn.addEventListener('click', () => {
+          this._closeToolsDrawer();
           this.sendChat('Walk to ' + name + ' and inspect it');
         });
         wrap.appendChild(btn);
       });
     }
 
-    // ---- Scanner & Laptop Actions ----
+    // ---- Scanner, AI Vision Re-detect & Laptop Actions ----
 
     async _triggerRealSenseScan() {
       this.el.btnScanRoom.disabled = true;
@@ -1255,7 +1500,7 @@
           const msg = d.message || d.detail || d.error || 'RealSense D435i camera not detected.';
           this.toast(msg, 'amber');
           this._appendFeed('SCANNER ERROR', msg, 'error');
-          this.el.bannerNoCameraMsg.textContent = msg + ' Click "Load Sample Room" to test immediately.';
+          this.el.bannerNoCameraMsg.textContent = msg;
           this.el.bannerNoCamera.classList.remove('hidden');
           this._fetchScannerStatus(false);
           return;
@@ -1263,7 +1508,7 @@
         this.toast('D435i 3D room scan complete!', 'ok');
         this._appendFeed('SCANNER', '3D scan saved: ' + (d.scan_id || 'active'), 'path');
         await Promise.all([this._fetchScans(), this._fetchCurrentScene()]);
-        if (this.scene) this.scene.setCameraMode('overview');
+        this._closeToolsDrawer();
       } catch (err) {
         this.toast('Scan request failed: ' + err.message, 'danger');
       } finally {
@@ -1284,13 +1529,58 @@
           return;
         }
         this.toast('Loaded 3D Sample Studio Room!', 'ok');
-        this._appendFeed('SCENE', 'Loaded 3D Sample Studio Room with A* occupancy grid & semantic furniture.', 'path');
+        this._appendFeed('SCENE', 'Loaded 3D Sample Studio Room with walls, furniture & A* grid.', 'path');
         await Promise.all([this._fetchScans(), this._fetchCurrentScene()]);
-        if (this.scene) this.scene.setCameraMode('overview');
+        this._closeToolsDrawer();
       } catch (err) {
         this.toast('Sample room failed: ' + err.message, 'danger');
       } finally {
         this.el.btnSampleRoom.disabled = false;
+      }
+    }
+
+    async _redetectRoomObjects() {
+      const btn = this.el.btnRedetectObjects;
+      if (!btn) return;
+      const span = btn.querySelector('span');
+      const prevText = span ? span.textContent : btn.textContent;
+      btn.disabled = true;
+      if (span) span.textContent = 'Detecting...';
+      this.toast('Running AI Vision & 3D furniture detection...');
+      this._appendFeed('VISION', 'Analyzing active 3D scan for walls & furniture...', 'tool');
+
+      try {
+        const body = { use_vision: true };
+        if (this.currentScene && this.currentScene.scan_id) {
+          body.scan_id = this.currentScene.scan_id;
+        }
+        const res = await this._api('/api/scanner/redetect', {
+          method: 'POST',
+          body: JSON.stringify(body)
+        });
+        const d = res.data || {};
+        if (!res.ok || d.ok === false) {
+          const msg = d.message || d.detail || d.error || 'Object detection failed.';
+          this.toast(msg, 'amber');
+          this._appendFeed('VISION WARN', msg, 'error');
+          return;
+        }
+
+        const methodLabel = d.method === 'ai_vision' ? 'AI Vision' : '3D Geometric';
+        const summary =
+          methodLabel + ' detected ' +
+          (d.object_count != null ? d.object_count : '?') + ' objects' +
+          (d.wall_count != null ? (' & ' + d.wall_count + ' walls') : '') + '.';
+        this.toast(summary, 'ok');
+        this._appendFeed('VISION', summary, 'path');
+        await Promise.all([this._fetchScans(), this._fetchCurrentScene()]);
+        this._closeToolsDrawer();
+      } catch (err) {
+        this.toast('Detect objects error: ' + err.message, 'danger');
+        this._appendFeed('VISION ERROR', err.message, 'error');
+      } finally {
+        btn.disabled = false;
+        if (span) span.textContent = prevText;
       }
     }
 
@@ -1345,7 +1635,7 @@
         this.toast('Loaded room file: ' + loadedId, 'ok');
         this._appendFeed('SCENE', 'Uploaded & activated room file "' + filename + '" (' + loadedId + ').', 'path');
         await Promise.all([this._fetchScans(), this._fetchCurrentScene()]);
-        if (this.scene) this.scene.setCameraMode('overview');
+        this._closeToolsDrawer();
       } catch (err) {
         this.toast('Upload failed: ' + err.message, 'danger');
         this._appendFeed('UPLOAD ERROR', err.message, 'error');
@@ -1361,18 +1651,13 @@
         if (res.ok && res.data && res.data.ok !== false) {
           this.toast('Switched to scan: ' + scanId, 'ok');
           await this._fetchCurrentScene();
-          if (this.scene) this.scene.setCameraMode('overview');
+          this._closeToolsDrawer();
         } else {
           this.toast('Failed to activate scan: ' + scanId, 'danger');
         }
       } catch (err) {
         this.toast('Activate scan error: ' + err.message, 'danger');
       }
-    }
-
-    _togglePlaceLaptop() {
-      if (!this.scene) return;
-      this._setPlaceLaptop(!this.scene.placementMode);
     }
 
     _setPlaceLaptop(active) {
@@ -1410,6 +1695,7 @@
     // ---- Chat & Realtime Transport (WebSocket + SSE Fallback) ----
 
     _setWsPill(state, text) {
+      if (!this.el.wsPill || !this.el.wsText) return;
       this.el.wsPill.classList.remove('ws-open', 'ws-sse', 'ws-connecting', 'ws-closed');
       this.el.wsPill.classList.add('ws-' + state);
       this.el.wsText.textContent = text;
@@ -1501,10 +1787,9 @@
       if (!clean) return;
 
       this._appendFeed('YOU', clean, 'user');
-      this._showSubtitle('YOU', clean, false);
+      this._showSubtitle('YOU', clean, false, { autoFade: true });
       this.el.btnSend.disabled = true;
 
-      // Prefer WebSocket if open; otherwise REST POST /api/chat
       if (this._ws && this._ws.readyState === WebSocket.OPEN) {
         try {
           this._ws.send(JSON.stringify({
@@ -1512,7 +1797,6 @@
             session_id: this.sessionId,
             message: clean
           }));
-          // Re-enable send button promptly while stream runs (state updates track activity)
           setTimeout(() => { this.el.btnSend.disabled = false; }, 350);
           return;
         } catch (_e) {}
@@ -1533,8 +1817,7 @@
             code: d.code || 'chat_error',
             message: d.message || d.detail || d.error || 'Agent request failed.'
           });
-        } else if (d.reply && (!this._sse)) {
-          // If neither WS nor SSE delivered assistant_reply, show it here
+        } else if (d.reply && !this._sse) {
           this._handleRealtimeEvent({ type: 'assistant_reply', text: d.reply });
         }
       } catch (err) {
@@ -1610,7 +1893,8 @@
         const text = ev.text || ev.message || '';
         if (text) {
           this._lastSpeakTimestamp = Date.now();
-          this._showSubtitle(this._getPersonaSpeakerLabel(), text, true);
+          const willSpeak = Boolean(this.voice && this.voice.enabled);
+          this._showSubtitle(this._getPersonaSpeakerLabel(), text, willSpeak, { autoFade: !willSpeak });
           if (this.voice) {
             this.voice.speak(text, ev.audio_url || (this.config && this.config.tts_audio_url) || '');
           }
@@ -1637,9 +1921,9 @@
         if (reply) {
           const speaker = this._getPersonaSpeakerLabel();
           this._appendFeed(speaker, reply, 'assistant');
-          this._showSubtitle(speaker, reply, false);
-          // Speak reply if speak() tool wasn't just called within last 2 seconds
-          if (Date.now() - this._lastSpeakTimestamp > 2000 && this.voice && this.voice.enabled) {
+          const willSpeak = Date.now() - this._lastSpeakTimestamp > 2000 && Boolean(this.voice && this.voice.enabled);
+          this._showSubtitle(speaker, reply, willSpeak, { autoFade: !willSpeak });
+          if (willSpeak) {
             this.voice.speak(reply, (this.config && this.config.tts_audio_url) || '');
           }
         }
@@ -1677,9 +1961,8 @@
         await this._fetchScans();
         await this._fetchCurrentScene();
         const resolvedId = scanId || (this.currentScene && this.currentScene.scan_id) || 'active';
-        this._appendFeed('SCENE', 'Loaded new 3D scan (' + resolvedId + ')', 'path');
-        this.toast('Loaded new 3D scan (' + resolvedId + ')', 'ok');
-        if (this.scene) this.scene.setCameraMode('overview');
+        this._appendFeed('SCENE', 'Loaded 3D scan (' + resolvedId + ')', 'path');
+        this.toast('Loaded 3D scan (' + resolvedId + ')', 'ok');
       }).catch(() => {});
       return this._sceneUpdateChain;
     }
@@ -1720,10 +2003,9 @@
       const st = this.laptopState;
       const title = st.title || st.query || st.url || 'Virtual Laptop Display';
       this.el.laptopWindowTitle.textContent = title;
-      this.el.laptopDockLabel.textContent = 'Laptop: ' + String(title).slice(0, 28);
+      this.el.laptopDockLabel.textContent = String(title).slice(0, 22);
       this.el.laptopUrlInput.value = st.url || st.query || '';
 
-      // External browser link
       if (isSafeHttpUrl(st.url)) {
         this.el.laptopExternalLink.href = st.url;
         this.el.laptopExternalLink.classList.remove('hidden');
@@ -1732,14 +2014,13 @@
         this.el.laptopExternalLink.classList.add('hidden');
       }
 
-      // 1. Search Results Tab
       const results = Array.isArray(st.results) ? st.results : [];
       this.el.laptopResultsCount.textContent = String(results.length);
       this.el.laptopResultsList.innerHTML = '';
 
       if (results.length === 0) {
         this.el.laptopResultsList.innerHTML =
-          '<div class="empty-hint">No search result list for this view. Check Live Embed or Readable Summary.</div>';
+          '<div class="empty-hint">No search result list for this view. Check Live Embed or Summary.</div>';
       } else {
         results.forEach((item) => {
           const card = document.createElement('div');
@@ -1784,12 +2065,10 @@
         });
       }
 
-      // 2. Live Embedded iframe Tab + X-Frame-Options Fallback
       if (isSafeHttpUrl(st.url)) {
         this.el.laptopIframePlaceholder.classList.add('hidden');
         if (st.embeddable_hint === false) {
           this.el.iframeBlockedNotice.classList.remove('hidden');
-          // Avoid broken grey error box if site explicitly blocks embedding
           this.el.laptopIframe.src = 'about:blank';
         } else {
           this.el.iframeBlockedNotice.classList.add('hidden');
@@ -1801,12 +2080,10 @@
         this.el.laptopIframe.src = 'about:blank';
       }
 
-      // 3. Readable Summary Tab
       this.el.laptopSummaryMeta.textContent = (st.title ? st.title + ' — ' : '') + (st.url || st.query || '');
       this.el.laptopSummaryText.textContent =
-        st.summary || (results.length ? 'Select a result or check the Search Results tab.' : 'No webpage summary extracted yet.');
+        st.summary || (results.length ? 'Select a result or check the Results tab.' : 'No webpage summary extracted yet.');
 
-      // Choose the best default tab automatically
       if (isSafeHttpUrl(st.url)) {
         this._switchLaptopTab(st.embeddable_hint === false ? 'summary' : 'iframe');
       } else if (results.length > 0) {
@@ -1835,11 +2112,14 @@
     // ---- Settings Drawer ----
 
     _openSettings() {
+      this._closeToolsDrawer();
+      this._setPersonaPopoverOpen(false);
       this._fetchConfig();
       this.el.cfgTestResult.classList.add('hidden');
       this.el.settingsBackdrop.classList.remove('hidden');
       this.el.settingsDrawer.classList.add('open');
       this.el.settingsDrawer.setAttribute('aria-hidden', 'false');
+      this.el.btnOpenSettings.setAttribute('aria-expanded', 'true');
       if (this.el.settingsForm) {
         this.el.settingsForm.scrollTop = 0;
       }
@@ -1849,6 +2129,7 @@
       this.el.settingsBackdrop.classList.add('hidden');
       this.el.settingsDrawer.classList.remove('open');
       this.el.settingsDrawer.setAttribute('aria-hidden', 'true');
+      this.el.btnOpenSettings.setAttribute('aria-expanded', 'false');
     }
 
     _buildConfigPatch(extra) {
@@ -1880,6 +2161,7 @@
         if (res.ok && res.data) {
           this._applyConfigToUI(res.data.config || res.data);
           this.toast('Settings saved.', 'ok');
+          this._closeSettings();
           if (!this.el.cfgDemoMode.checked) {
             this._probeLlmStatus();
           }
@@ -1917,7 +2199,7 @@
         if (res.ok && res.data) {
           this._applyConfigToUI(res.data.config || res.data);
           this.el.bannerLlmError.classList.add('hidden');
-          this.toast('Demo Mode enabled — real local room tools active offline!', 'ok');
+          this.toast('Demo Mode enabled — local 3D tools active offline!', 'ok');
         }
       } catch (err) {
         this.toast('Could not enable Demo Mode: ' + err.message, 'danger');
@@ -1929,7 +2211,6 @@
       this.el.cfgTestResult.classList.remove('hidden', 'ok', 'err');
       this.el.cfgTestResult.textContent = 'Testing connection...';
       try {
-        // Save first if user typed changes so test checks current form, or pass patch directly
         const res = await this._api('/api/config/test', {
           method: 'POST',
           body: JSON.stringify(this._buildConfigPatch())
@@ -1954,7 +2235,7 @@
       }
     }
 
-    // ---- UI Helpers ----
+    // ---- UI Helpers & Auto-Fading Ephemeral Subtitle ----
 
     _setAgentStateUI(stateName) {
       const clean = String(stateName || 'idle').toLowerCase();
@@ -1977,11 +2258,40 @@
       });
     }
 
-    _showSubtitle(role, text, animateBars) {
+    _clearSubtitleTimers() {
+      if (this._subtitleFadeTimer) {
+        clearTimeout(this._subtitleFadeTimer);
+        this._subtitleFadeTimer = null;
+      }
+      if (this._subtitleHideTimer) {
+        clearTimeout(this._subtitleHideTimer);
+        this._subtitleHideTimer = null;
+      }
+    }
+
+    _scheduleSubtitleFade() {
+      this._clearSubtitleTimers();
+      this._subtitleFadeTimer = setTimeout(() => {
+        if (this._isSpeaking || this._isListening) return;
+        this.el.subtitleBar.classList.add('fading');
+        this._subtitleHideTimer = setTimeout(() => {
+          if (this._isSpeaking || this._isListening) return;
+          this.el.subtitleBar.classList.add('hidden');
+          this.el.subtitleBar.classList.remove('fading');
+        }, 460);
+      }, SUBTITLE_AUTOFADE_MS);
+    }
+
+    _showSubtitle(role, text, animateBars, options) {
+      const opts = options || {};
+      this._clearSubtitleTimers();
       this.el.subtitleRole.textContent = role;
       this.el.subtitleText.textContent = text;
-      this.el.subtitleBar.classList.remove('hidden');
+      this.el.subtitleBar.classList.remove('hidden', 'fading');
       this.el.subtitleVoiceBars.classList.toggle('active', Boolean(animateBars));
+      if (opts.autoFade !== false && !animateBars && !this._isSpeaking && !this._isListening) {
+        this._scheduleSubtitleFade();
+      }
     }
 
     _appendFeed(tag, text, kind) {
@@ -2014,7 +2324,7 @@
       this.el.toastContainer.appendChild(div);
       setTimeout(() => {
         div.remove();
-      }, 4200);
+      }, 3800);
     }
   }
 

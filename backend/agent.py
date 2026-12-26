@@ -20,6 +20,100 @@ from backend.tools import RoomToolRegistry
 
 EmitCallback = Callable[[dict[str, Any]], Union[Awaitable[None], None]]
 
+NON_CHAT_MODEL_SUBSTRINGS: tuple[str, ...] = (
+    "-tts",
+    "embedding",
+    "imagen",
+    "veo",
+    "whisper",
+    "audio-",
+    "aqa",
+    "lyria",
+    "realtime",
+    "moderation",
+    "dall-e",
+    "speech",
+    "transcribe",
+    "bison",
+)
+
+RECOMMENDED_CHAT_MODELS: tuple[str, ...] = (
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+    "google/gemini-2.5-flash",
+    "gpt-4o-mini",
+    "claude-3.5-sonnet",
+    "llama-3.3-70b-versatile",
+)
+
+_UNSUPPORTED_MODEL_HINTS: tuple[str, ...] = (
+    "not found",
+    "does not exist",
+    "not supported",
+    "unsupported",
+    "modality",
+    "modalities",
+    "cannot be used for",
+    "chat completions",
+    "generatecontent",
+    "audio",
+    "tts",
+    "embedding",
+)
+
+
+def is_non_chat_model(model_name: str) -> bool:
+    """Return True if a model ID looks like a non-chat (TTS, embedding, image, audio, video) model."""
+    lower = str(model_name or "").strip().lower()
+    if not lower:
+        return False
+    return any(sub in lower for sub in NON_CHAT_MODEL_SUBSTRINGS)
+
+
+def suggest_chat_model(base_url: str) -> str:
+    """Suggest a reliable chat-capable model ID based on provider base_url."""
+    lower = str(base_url or "").strip().lower()
+    if "generativelanguage.googleapis.com" in lower:
+        return "gemini-2.5-flash"
+    if "openrouter.ai" in lower:
+        return "google/gemini-2.5-flash"
+    if "api.groq.com" in lower:
+        return "llama-3.3-70b-versatile"
+    if "api.openai.com" in lower:
+        return "gpt-4o-mini"
+    if is_local_endpoint(base_url):
+        return "llama3.2"
+    return "gemini-2.5-flash"
+
+
+def _recommended_model_sort_key(model_id: str, original_index: int) -> tuple[int, int, int]:
+    """Sort key putting recommended chat models first while preserving original order for others."""
+    lower = model_id.lower()
+    for rank, rec in enumerate(RECOMMENDED_CHAT_MODELS):
+        if lower == rec:
+            return (0, rank, original_index)
+    # Secondary boost for provider-prefixed recommended models (e.g., anthropic/claude-3.5-sonnet)
+    suffix = lower.rsplit("/", 1)[-1]
+    for rank, rec in enumerate(RECOMMENDED_CHAT_MODELS):
+        if suffix == rec:
+            return (1, rank, original_index)
+    return (2, 0, original_index)
+
+
+def _format_unsupported_model_error(model_name: str, base_url: str, status_code: int, detail: str = "") -> str:
+    suggested = suggest_chat_model(base_url)
+    extra = ""
+    if is_non_chat_model(model_name):
+        extra = " This appears to be a non-chat (TTS/audio/embedding/media) model."
+    detail_clean = detail.strip()[:160]
+    detail_part = f" Provider detail: {detail_clean}" if detail_clean else ""
+    return (
+        f"Model '{model_name}' failed with HTTP {status_code} on {base_url} — it was not found or "
+        f"does not support chat completions.{extra} Open Settings and switch to a chat model such as "
+        f"'{suggested}'.{detail_part}"
+    )
+
 JSON_FALLBACK_INSTRUCTION = (
     "\n\nTOOL CALLING PROTOCOL (JSON ONLY):\n"
     "You MUST respond with a single valid JSON object and nothing else.\n"
@@ -554,8 +648,27 @@ class AgentOrchestrator:
                             session_id,
                         )
 
+                if resp.status_code == 404:
+                    return await self._fail_loudly(
+                        "llm_unreachable",
+                        _format_unsupported_model_error(cfg.model_name, endpoint, 404, resp.text or ""),
+                        emit,
+                        session_id,
+                    )
+
                 if resp.status_code >= 400:
                     body_snippet = (resp.text or "")[:300]
+                    body_lower = body_snippet.lower()
+                    if resp.status_code in (400, 422) and (
+                        is_non_chat_model(cfg.model_name)
+                        or any(hint in body_lower for hint in _UNSUPPORTED_MODEL_HINTS)
+                    ):
+                        return await self._fail_loudly(
+                            "llm_unreachable",
+                            _format_unsupported_model_error(cfg.model_name, endpoint, resp.status_code, body_snippet),
+                            emit,
+                            session_id,
+                        )
                     return await self._fail_loudly(
                         "llm_unreachable",
                         f"LLM endpoint returned HTTP {resp.status_code}: {body_snippet}",
@@ -1091,25 +1204,22 @@ class AgentOrchestrator:
 
         headers = _build_provider_headers(cfg)
 
-        async with httpx.AsyncClient(transport=self.transport, timeout=8.0) as client:
+        async with httpx.AsyncClient(transport=self.transport, timeout=10.0) as client:
             if cfg.mode == "openai_compatible":
                 models_endpoint = _models_url(cfg.base_url)
+                models_ok = False
+                models_status = 0
                 try:
                     resp = await client.get(models_endpoint, headers=headers)
-                    if resp.status_code < 400:
-                        return {
-                            "ok": True,
-                            "mode": cfg.mode,
-                            "base_url": cfg.base_url,
-                            "model_name": cfg.model_name,
-                            "message": f"Connected to {cfg.base_url} (HTTP {resp.status_code}).",
-                        }
+                    models_status = resp.status_code
                     if resp.status_code in (401, 403):
                         return {
                             "ok": False,
                             "code": "llm_unreachable",
                             "message": f"Authentication rejected (HTTP {resp.status_code}). Check your API key.",
                         }
+                    if resp.status_code < 400:
+                        models_ok = True
                 except httpx.HTTPError as exc:
                     return {
                         "ok": False,
@@ -1117,37 +1227,90 @@ class AgentOrchestrator:
                         "message": f"Cannot reach {models_endpoint}: {exc}",
                     }
 
-                # Fallback ping to /chat/completions if /models is unsupported
-                chat_endpoint = _chat_completions_url(cfg.base_url)
-                try:
-                    resp = await client.post(
-                        chat_endpoint,
-                        headers=headers,
-                        json={
-                            "model": cfg.model_name,
-                            "messages": [{"role": "user", "content": "ping"}],
-                            "max_tokens": 1,
-                        },
-                    )
-                    if resp.status_code < 400:
+                # When a model_name is configured, run a real lightweight 1-token chat completion probe
+                # so non-chat / missing models (e.g. *-tts, embedding) fail immediately with an actionable message.
+                if cfg.model_name:
+                    chat_endpoint = _chat_completions_url(cfg.base_url)
+                    try:
+                        chat_resp = await client.post(
+                            chat_endpoint,
+                            headers=headers,
+                            json={
+                                "model": cfg.model_name,
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "max_tokens": 1,
+                                "temperature": 0,
+                            },
+                        )
+                    except httpx.HTTPError as exc:
+                        return {
+                            "ok": False,
+                            "code": "llm_unreachable",
+                            "message": f"Cannot reach {chat_endpoint}: {exc}",
+                        }
+
+                    if chat_resp.status_code < 400:
                         return {
                             "ok": True,
                             "mode": cfg.mode,
                             "base_url": cfg.base_url,
                             "model_name": cfg.model_name,
-                            "message": f"Connected to {chat_endpoint} (HTTP {resp.status_code}).",
+                            "message": (
+                                f"Connected to {cfg.base_url} and verified chat model "
+                                f"'{cfg.model_name}' (HTTP {chat_resp.status_code})."
+                            ),
                         }
+
+                    if chat_resp.status_code in (401, 403):
+                        return {
+                            "ok": False,
+                            "code": "llm_unreachable",
+                            "message": f"Authentication rejected on /chat/completions (HTTP {chat_resp.status_code}). Check your API key.",
+                        }
+
+                    chat_body = (chat_resp.text or "")[:300]
+                    chat_lower = chat_body.lower()
+                    if chat_resp.status_code == 404 or (
+                        chat_resp.status_code in (400, 422)
+                        and (
+                            is_non_chat_model(cfg.model_name)
+                            or any(hint in chat_lower for hint in _UNSUPPORTED_MODEL_HINTS)
+                        )
+                    ):
+                        return {
+                            "ok": False,
+                            "code": "llm_model_not_supported",
+                            "base_url": cfg.base_url,
+                            "model_name": cfg.model_name,
+                            "suggested_model": suggest_chat_model(cfg.base_url),
+                            "message": _format_unsupported_model_error(
+                                cfg.model_name,
+                                cfg.base_url,
+                                chat_resp.status_code,
+                                chat_body,
+                            ),
+                        }
+
                     return {
                         "ok": False,
                         "code": "llm_unreachable",
-                        "message": f"Endpoint returned HTTP {resp.status_code}: {(resp.text or '')[:200]}",
+                        "message": f"Chat probe returned HTTP {chat_resp.status_code}: {chat_body[:200]}",
                     }
-                except httpx.HTTPError as exc:
+
+                if models_ok:
                     return {
-                        "ok": False,
-                        "code": "llm_unreachable",
-                        "message": f"Cannot reach {chat_endpoint}: {exc}",
+                        "ok": True,
+                        "mode": cfg.mode,
+                        "base_url": cfg.base_url,
+                        "model_name": cfg.model_name,
+                        "message": f"Connected to {cfg.base_url} (HTTP {models_status}).",
                     }
+
+                return {
+                    "ok": False,
+                    "code": "llm_unreachable",
+                    "message": f"Endpoint {models_endpoint} returned HTTP {models_status}.",
+                }
 
             # Agent Zero or Hermes HTTP gateway probe
             try:
@@ -1267,7 +1430,8 @@ class AgentOrchestrator:
 
         is_gemini = "generativelanguage.googleapis.com" in cfg.base_url.lower()
         seen: set[str] = set()
-        model_ids: list[str] = []
+        raw_chat_ids: list[str] = []
+        filtered_out = 0
         for item in raw_items:
             if isinstance(item, str):
                 mid = item.strip()
@@ -1279,16 +1443,25 @@ class AgentOrchestrator:
                 continue
             if is_gemini and mid.startswith("models/"):
                 mid = mid[len("models/") :]
-            if mid and mid not in seen:
-                seen.add(mid)
-                model_ids.append(mid)
-            if len(model_ids) >= 300:
-                break
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            if is_non_chat_model(mid):
+                filtered_out += 1
+                continue
+            raw_chat_ids.append(mid)
+
+        ranked_pairs = sorted(
+            enumerate(raw_chat_ids),
+            key=lambda pair: _recommended_model_sort_key(pair[1], pair[0]),
+        )
+        model_ids = [mid for _, mid in ranked_pairs[:300]]
 
         return {
             "ok": True,
             "base_url": cfg.base_url,
             "models": model_ids,
             "count": len(model_ids),
-            "message": f"Fetched {len(model_ids)} models from {models_endpoint}.",
+            "filtered_out": filtered_out,
+            "message": f"Fetched {len(model_ids)} chat models from {models_endpoint}.",
         }

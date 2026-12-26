@@ -647,6 +647,12 @@ class TestAgentOrchestrator(unittest.IsolatedAsyncioTestCase):
             if request.url.path.endswith("/models"):
                 return httpx.Response(200, json={"data": [{"id": "llama3.2"}]})
             body = json.loads(request.content.decode("utf-8"))
+            # Lightweight 1-token chat probe from test_connection()
+            if body.get("max_tokens") == 1 and "tools" not in body:
+                return httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"role": "assistant", "content": "hi"}}]},
+                )
             self.assertIn("tools", body)
             call_count["n"] += 1
             if call_count["n"] == 1:
@@ -1165,16 +1171,28 @@ class TestAndroidRGBDIngest(unittest.TestCase):
                 self.assertGreater(floor_band.shape[0], 100)
                 self.assertAlmostEqual(float(np.median(floor_band[:, 1])), 0.0, delta=0.04)
 
-                # 3. Verify semantic obstacle detection and laptop placement on table-height cluster
+                # 3. Verify perimeter walls extracted + semantic furniture detection + laptop placement on desk
                 objs_meta = json.loads((scan_dir / "scene_objects.json").read_text(encoding="utf-8"))
                 self.assertEqual(objs_meta["floor_y"], 0.0)
+                walls = objs_meta.get("walls") or []
+                self.assertTrue(
+                    any(w["id"] == "wall_north" for w in walls),
+                    f"Expected wall_north in {walls}",
+                )
                 objects = objs_meta["objects"]
-                table_objs = [o for o in objects if o["label"] == "desk_or_table"]
-                self.assertGreaterEqual(len(table_objs), 1, f"Expected desk_or_table in {[o['name'] for o in objects]}")
+                self.assertTrue(all("furniture_type" in o for o in objects))
+                table_objs = [o for o in objects if o["furniture_type"] in ("desk", "table")]
+                self.assertGreaterEqual(len(table_objs), 1, f"Expected desk/table in {[o['name'] for o in objects]}")
                 table = table_objs[0]
                 self.assertAlmostEqual(table["bbox_max"][1], 0.76, delta=0.12)
                 self.assertAlmostEqual(table["position"][0], 0.0, delta=0.35)
                 self.assertAlmostEqual(table["position"][2], -1.5, delta=0.35)
+
+                # Verify yaw-spread RGB+Depth keyframes were saved on disk
+                kf_dir = scan_dir / "keyframes"
+                self.assertTrue(kf_dir.is_dir())
+                self.assertGreaterEqual(len(list(kf_dir.glob("frame_*.png"))), 2)
+                self.assertGreaterEqual(len(list(kf_dir.glob("frame_*.npz"))), 2)
 
                 laptop_pose = objs_meta["laptop_pose"]
                 self.assertEqual(laptop_pose["placed_on"], table["name"])
@@ -1378,11 +1396,11 @@ class TestAndroidRGBDIngest(unittest.TestCase):
                     self.assertEqual(scene_body["source"], "android_d435i")
                     self.assertEqual(scene_body["scan_id"], fin_body["scan_id"])
 
-                    # Enable demo mode and confirm avatar walks cleanly to the detected table/laptop in the ingested room
+                    # Enable demo mode and confirm avatar walks cleanly to the detected desk in the ingested room
                     client.post("/api/config", json={"demo_mode": True})
                     r_walk = client.post(
                         "/api/chat",
-                        json={"session_id": "ingest-walk", "message": "Walk to the desk_or_table"},
+                        json={"session_id": "ingest-walk", "message": "Walk to the desk"},
                     )
                     self.assertEqual(r_walk.status_code, 200)
                     walk_json = r_walk.json()
@@ -1990,6 +2008,357 @@ class TestBYOKPresetsAndCyberdeckPersonas(unittest.IsolatedAsyncioTestCase):
                         "http://127.0.0.1:8090",
                     )
                     self.assertEqual(seen_requests[-1]["headers"]["x-title"], "RoomTwin Agent")
+
+            gc.collect()
+
+
+class TestLLMModelFilteringAndRoomVision(unittest.IsolatedAsyncioTestCase):
+    """Tests for non-chat model filtering, 404 chat probe detection, wall/furniture separation, PNG keyframes, AI Vision 2D->3D back-projection, and /api/scanner/redetect."""
+
+    async def test_non_chat_model_filtering_and_recommended_sorting(self) -> None:
+        def gemini_models_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {"id": "models/gemini-2.5-flash-preview-tts"},
+                        {"id": "models/text-embedding-004"},
+                        {"id": "models/imagen-3.0-generate-002"},
+                        {"id": "models/veo-2.0-generate-001"},
+                        {"id": "models/whisper-large-v3"},
+                        {"id": "models/gemini-audio-preview"},
+                        {"id": "models/aqa"},
+                        {"id": "models/lyria-base"},
+                        {"id": "models/gpt-4o-realtime-preview"},
+                        {"id": "models/omni-moderation-latest"},
+                        {"id": "models/dall-e-3"},
+                        {"id": "models/speech-01"},
+                        {"id": "models/gpt-4o-mini-transcribe"},
+                        {"id": "models/text-bison-001"},
+                        {"id": "models/gemini-1.5-flash"},
+                        {"id": "models/gemini-2.0-flash"},
+                        {"id": "models/gemini-2.5-pro"},
+                        {"id": "models/gemini-2.5-flash"},
+                    ],
+                },
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_store = ConfigStore(root / "config.json", env_path=root / ".env")
+            memory = SessionMemory(root / "data" / "sessions.db")
+            scanner = RoomScanner(root / "scans")
+            tools = RoomToolRegistry(scanner, config_store=cfg_store)
+            agent = AgentOrchestrator(cfg_store, memory, tools, transport=httpx.MockTransport(gemini_models_handler))
+            cfg_store.update(
+                {
+                    "mode": "openai_compatible",
+                    "provider_preset": "gemini",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "api_key": "AIza-filter-test-1234",
+                }
+            )
+            res = await agent.list_remote_models()
+            self.assertTrue(res["ok"])
+            self.assertEqual(
+                res["models"],
+                [
+                    "gemini-2.5-flash",
+                    "gemini-2.5-pro",
+                    "gemini-2.0-flash",
+                    "gemini-1.5-flash",
+                ],
+            )
+            self.assertEqual(res["filtered_out"], 14)
+
+    async def test_connection_and_run_turn_catch_non_chat_404_model(self) -> None:
+        probe_payloads: list[dict[str, Any]] = []
+
+        def gemini_tts_404_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/models"):
+                return httpx.Response(200, json={"data": [{"id": "models/gemini-2.5-flash-preview-tts"}]})
+            body = json.loads(request.content.decode("utf-8"))
+            probe_payloads.append(body)
+            model = body.get("model", "")
+            if model == "gemini-2.5-flash-preview-tts":
+                return httpx.Response(
+                    404,
+                    json={"error": {"message": "models/gemini-2.5-flash-preview-tts is not found for chat completions"}},
+                )
+            if model == "bad-modality-model":
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "Unsupported modality: audio-only model cannot be used for chat completions"}},
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "OK"}}]},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_store = ConfigStore(root / "config.json", env_path=root / ".env")
+            memory = SessionMemory(root / "data" / "sessions.db")
+            scanner = RoomScanner(root / "scans")
+            scanner.generate_sample_room("sample_studio")
+            transport = httpx.MockTransport(gemini_tts_404_handler)
+            tools = RoomToolRegistry(scanner, config_store=cfg_store, transport=transport)
+            agent = AgentOrchestrator(cfg_store, memory, tools, transport=transport)
+
+            cfg_store.update(
+                {
+                    "mode": "openai_compatible",
+                    "provider_preset": "gemini",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "api_key": "AIza-tts-test-9999",
+                    "model_name": "gemini-2.5-flash-preview-tts",
+                    "demo_mode": False,
+                }
+            )
+
+            # 1. test_connection() must probe /chat/completions and catch 404 TTS model cleanly
+            conn_tts = await agent.test_connection()
+            self.assertFalse(conn_tts["ok"])
+            self.assertEqual(conn_tts["code"], "llm_model_not_supported")
+            self.assertIn("gemini-2.5-flash-preview-tts", conn_tts["message"])
+            self.assertIn("gemini-2.5-flash", conn_tts["message"])
+            self.assertEqual(probe_payloads[0]["max_tokens"], 1)
+            self.assertEqual(probe_payloads[0]["temperature"], 0)
+
+            # 2. HTTP 400 unsupported modality is also caught by test_connection()
+            cfg_store.update({"model_name": "bad-modality-model"})
+            conn_400 = await agent.test_connection()
+            self.assertFalse(conn_400["ok"])
+            self.assertEqual(conn_400["code"], "llm_model_not_supported")
+            self.assertIn("bad-modality-model", conn_400["message"])
+            self.assertIn("gemini-2.5-flash", conn_400["message"])
+
+            # 3. run_turn() emits a crystal-clear actionable 404 error naming the model & suggesting gemini-2.5-flash
+            cfg_store.update({"model_name": "gemini-2.5-flash-preview-tts"})
+            events: list[dict[str, Any]] = []
+            turn_res = await agent.run_turn("tts-fail-1", "Walk to the desk", emit=events.append)
+            self.assertFalse(turn_res["ok"])
+            self.assertEqual(turn_res["code"], "llm_unreachable")
+            self.assertIn("gemini-2.5-flash-preview-tts", turn_res["error"])
+            self.assertIn("gemini-2.5-flash", turn_res["error"])
+            self.assertTrue(
+                any(e["type"] == "error" and "gemini-2.5-flash-preview-tts" in e["message"] for e in events)
+            )
+
+            # 4. Switching to valid chat model passes test_connection()
+            cfg_store.update({"model_name": "gemini-2.5-flash"})
+            conn_ok = await agent.test_connection()
+            self.assertTrue(conn_ok["ok"])
+            self.assertIn("gemini-2.5-flash", conn_ok["message"])
+
+    def test_wall_extraction_separates_walls_from_furniture_and_splits_oversized_blobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            scanner = RoomScanner(Path(tmp) / "scans")
+
+            # 1. Sample room includes architectural walls + furniture_type on every object
+            sample = scanner.generate_sample_room("sample_walls_check")
+            self.assertTrue(sample["ok"])
+            self.assertGreaterEqual(sample["wall_count"], 4)
+            sample_scene = sample["scene"]
+            self.assertGreaterEqual(len(sample_scene["walls"]), 4)
+            self.assertTrue(all("furniture_type" in o for o in sample_scene["objects"]))
+
+            # 2. Synthetic 4-walled room where furniture sits close to perimeter walls:
+            #    walls must be extracted into `walls` and stripped BEFORE clustering so no giant 3.3m blob forms.
+            rng = np.random.default_rng(101)
+            pts_list: list[np.ndarray] = []
+            cols_list: list[np.ndarray] = []
+
+            def add_box(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float, n: int, rgb: tuple[float, float, float]) -> None:
+                px = rng.uniform(x0, x1, n)
+                py = rng.uniform(y0, y1, n)
+                pz = rng.uniform(z0, z1, n)
+                pts_list.append(np.stack([px, py, pz], axis=1).astype(np.float32))
+                cols_list.append(np.tile(np.array(rgb, dtype=np.float32), (n, 1)))
+
+            # Floor (4.0m x 4.0m at y=0)
+            add_box(-2.0, 2.0, -0.005, 0.005, -2.0, 2.0, 2500, (0.2, 0.22, 0.25))
+            # 4 perimeter walls (height 2.45m)
+            add_box(-2.0, 2.0, 0.0, 2.45, -2.05, -1.96, 1200, (0.4, 0.42, 0.48))  # north
+            add_box(-2.0, 2.0, 0.0, 2.45, 1.96, 2.05, 1200, (0.4, 0.42, 0.48))   # south
+            add_box(-2.05, -1.96, 0.0, 2.45, -2.0, 2.0, 1200, (0.4, 0.42, 0.48)) # west
+            add_box(1.96, 2.05, 0.0, 2.45, -2.0, 2.0, 1200, (0.4, 0.42, 0.48))   # east
+
+            # Desk near north-west corner (1.3m x 0.76m x 0.7m, starting 0.28m from wall)
+            add_box(-1.68, -0.38, 0.70, 0.76, -1.68, -0.98, 450, (0.25, 0.22, 0.20))
+            add_box(-1.68, -0.38, 0.05, 0.72, -1.68, -0.98, 250, (0.20, 0.20, 0.24))
+            # Bookshelf near east wall (0.45m x 1.75m x 1.0m)
+            add_box(1.15, 1.60, 0.05, 1.75, -0.50, 0.50, 500, (0.38, 0.26, 0.18))
+            # Coffee table in center-south (1.1m x 0.44m x 0.65m)
+            add_box(-0.55, 0.55, 0.38, 0.44, 0.40, 1.05, 420, (0.45, 0.34, 0.24))
+
+            all_pts = np.vstack(pts_list)
+            all_cols = np.vstack(cols_list)
+            res = scanner._process_and_save_point_cloud(all_pts, all_cols, "walled_room", "test")
+            self.assertTrue(res["ok"], res)
+            scene = res["scene"]
+            wall_ids = {w["id"] for w in scene["walls"]}
+            self.assertEqual(wall_ids, {"wall_north", "wall_south", "wall_west", "wall_east"})
+
+            interior_objs = [o for o in scene["objects"] if o["name"] != "laptop"]
+            self.assertGreaterEqual(len(interior_objs), 3, f"Expected 3 separated furniture objects, got {interior_objs}")
+            for obj in interior_objs:
+                self.assertIn("furniture_type", obj)
+                # No object should have fused with walls into a giant >2.3m x >2.3m blob
+                self.assertFalse(
+                    obj["dimensions"][0] > 2.3 and obj["dimensions"][2] > 2.3,
+                    f"Giant merged blob detected: {obj}",
+                )
+            ftypes = {o["furniture_type"] for o in interior_objs}
+            self.assertIn("desk", ftypes)
+            self.assertIn("bookshelf", ftypes)
+            self.assertIn("coffee_table", ftypes)
+
+            # 3. Direct oversized blob splitting (>2.2m in both X and Z)
+            blob_pts = np.vstack(
+                [
+                    np.column_stack([rng.uniform(-1.5, -0.2, 400), rng.uniform(0.15, 0.78, 400), rng.uniform(-1.5, -0.3, 400)]),
+                    np.column_stack([rng.uniform(0.2, 1.5, 400), rng.uniform(0.15, 1.65, 400), rng.uniform(0.2, 1.5, 400)]),
+                    # Thin noisy bridge connecting the two furniture pieces
+                    np.column_stack([rng.uniform(-0.3, 0.3, 120), rng.uniform(0.20, 0.50, 120), rng.uniform(-0.3, 0.3, 120)]),
+                ]
+            ).astype(np.float32)
+            blob_cols = np.full_like(blob_pts, 0.5)
+            from backend.scanner import _split_oversized_cluster
+
+            parts = _split_oversized_cluster(blob_pts, blob_cols, floor_y=0.0, max_span=2.2)
+            self.assertGreaterEqual(len(parts), 2, "Oversized >2.2m x 2.2m blob must be subdivided")
+
+    def test_keyframe_png_saving_ai_vision_backprojection_and_redetect_endpoint(self) -> None:
+        vision_requests: list[dict[str, Any]] = []
+
+        def vision_llm_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            vision_requests.append(body)
+            # Verify base64 PNG data URL block was sent
+            user_content = body["messages"][0]["content"]
+            img_blocks = [b for b in user_content if isinstance(b, dict) and b.get("type") == "image_url"]
+            self.assertGreaterEqual(len(img_blocks), 1)
+            img_url = img_blocks[0]["image_url"]["url"]
+            self.assertTrue(img_url.startswith("data:image/png;base64,"))
+            # Return bounding boxes covering the desk (view 1: yaw=0) and bookshelf (view 2: yaw=-85)
+            idx = len(vision_requests)
+            if idx == 1:
+                dets = [{"label": "desk", "box_2d": [460, 260, 880, 740]}]
+            else:
+                dets = [{"label": "bookshelf", "box_2d": [180, 260, 880, 740]}]
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": json.dumps(dets)}}]},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_store = ConfigStore(root / "config.json", env_path=root / ".env")
+            memory = SessionMemory(root / "data" / "sessions.db")
+            scans_dir = root / "scans"
+            scanner = RoomScanner(scans_dir)
+            app = create_app(
+                base_dir=REPO_ROOT,
+                config_store=cfg_store,
+                memory=memory,
+                scanner=scanner,
+                transport=httpx.MockTransport(vision_llm_handler),
+            )
+
+            raw_floor_y = -0.20
+            boxes = [
+                # Desk in front (-Z)
+                ((-0.60, raw_floor_y, -1.85), (0.60, raw_floor_y + 0.76, -1.15), (170, 120, 75)),
+                # Bookshelf to the right (+X)
+                ((1.45, raw_floor_y, -0.45), (1.90, raw_floor_y + 1.65, 0.45), (130, 95, 165)),
+                # Back wall along z = -2.45
+                ((-2.40, raw_floor_y, -2.55), (2.40, raw_floor_y + 2.10, -2.42), (90, 110, 130)),
+            ]
+
+            with TestClient(app) as client:
+                # 1. Ingest 2 yaw-spread RGB-D frames (demo_mode=True initially so finish doesn't auto-fire vision yet)
+                client.post("/api/config", json={"demo_mode": True})
+                iid = client.post("/api/scanner/ingest/start", json={"scan_name": "vision_room"}).json()["ingest_id"]
+                for yaw_deg in (0.0, -85.0):
+                    frame = _render_synthetic_rgbd_frame(
+                        pose_yaw_deg=yaw_deg,
+                        pose_pitch_deg=-15.0,
+                        pose_roll_deg=0.0,
+                        pose_xyz=[0.0, raw_floor_y + 1.15, 0.0],
+                        floor_y=raw_floor_y,
+                        boxes=boxes,
+                    )
+                    r_f = client.post("/api/scanner/ingest/frame", json={"ingest_id": iid, **frame})
+                    self.assertEqual(r_f.status_code, 200)
+
+                r_fin = client.post("/api/scanner/ingest/finish", json={"ingest_id": iid})
+                self.assertEqual(r_fin.status_code, 200)
+                fin_body = r_fin.json()
+                self.assertTrue(fin_body["ok"])
+                scan_id = fin_body["scan_id"]
+                self.assertEqual(fin_body["keyframe_count"], 2)
+
+                # Verify pure-Python PNG signature + IHDR dimensions + NPZ arrays on disk
+                kf_dir = scans_dir / scan_id / "keyframes"
+                png0 = (kf_dir / "frame_00.png").read_bytes()
+                self.assertEqual(png0[:8], b"\x89PNG\r\n\x1a\n")
+                self.assertEqual(png0[12:16], b"IHDR")
+                png_w, png_h = struct.unpack(">II", png0[16:24])
+                self.assertEqual((png_w, png_h), (160, 120))
+                self.assertIn(b"IDAT", png0)
+                self.assertIn(b"IEND", png0)
+
+                with np.load(kf_dir / "frame_00.npz") as npz0:
+                    self.assertEqual(npz0["depth_u16"].shape, (120, 160))
+                    self.assertEqual(npz0["intrinsics"].shape, (7,))
+                    self.assertEqual(npz0["pose"].shape, (6,))
+
+                # 2. Configure BYOK Gemini key and call POST /api/scanner/redetect with live WS listener
+                client.post(
+                    "/api/config",
+                    json={
+                        "mode": "openai_compatible",
+                        "provider_preset": "gemini",
+                        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                        "api_key": "AIza-vision-test-7777",
+                        "model_name": "gemini-2.5-flash",
+                        "demo_mode": False,
+                    },
+                )
+                with client.websocket_connect("/ws?session_id=vision-ws") as ws:
+                    r_redetect = client.post("/api/scanner/redetect", json={"scan_id": scan_id, "use_vision": True})
+                    self.assertEqual(r_redetect.status_code, 200, r_redetect.text)
+                    red_body = r_redetect.json()
+                    self.assertTrue(red_body["ok"])
+                    self.assertEqual(red_body["scan_id"], scan_id)
+                    self.assertEqual(red_body["method"], "ai_vision")
+                    self.assertGreaterEqual(red_body["object_count"], 3)
+                    self.assertGreaterEqual(red_body["wall_count"], 1)
+
+                    ws_ev = ws.receive_json()
+                    self.assertEqual(ws_ev["type"], "scene_updated")
+                    self.assertEqual(ws_ev["scan_id"], scan_id)
+
+                # Verify back-projected 3D desk & bookshelf coordinates align with leveled world
+                objs = red_body["objects"]
+                desk = next((o for o in objs if o["furniture_type"] == "desk"), None)
+                shelf = next((o for o in objs if o["furniture_type"] == "bookshelf"), None)
+                self.assertIsNotNone(desk, f"Missing vision-detected desk in {objs}")
+                self.assertIsNotNone(shelf, f"Missing vision-detected bookshelf in {objs}")
+                self.assertAlmostEqual(desk["position"][0], 0.0, delta=0.45)
+                self.assertAlmostEqual(desk["position"][2], -1.5, delta=0.55)
+                self.assertAlmostEqual(shelf["position"][0], 1.65, delta=0.45)
+                self.assertEqual(red_body["laptop_pose"]["placed_on"], desk["name"])
+
+                # 3. POST /api/scanner/redetect with use_vision=False falls back cleanly to geometric_3d
+                r_geo = client.post("/api/scanner/redetect", json={"scan_id": scan_id, "use_vision": False})
+                self.assertEqual(r_geo.status_code, 200)
+                geo_body = r_geo.json()
+                self.assertTrue(geo_body["ok"])
+                self.assertEqual(geo_body["method"], "geometric_3d")
+                self.assertGreaterEqual(geo_body["wall_count"], 1)
 
             gc.collect()
 

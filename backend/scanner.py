@@ -12,13 +12,16 @@ import struct
 import tempfile
 import threading
 import uuid
+import zlib
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+import httpx
 import numpy as np
 
+from backend.config import AppConfig, is_local_endpoint
 from backend.pathfinding import find_nearest_free, grid_to_world, world_to_grid
 
 # Graceful optional hardware & CV imports so the app runs cleanly without D435i hardware attached.
@@ -885,22 +888,803 @@ def _voxel_downsample_numpy(
     return ds_pts, ds_cols
 
 
-def _ransac_level_floor_numpy(
+def _encode_rgb_png(rgb_u8: np.ndarray) -> bytes:
+    """Encode an (H, W, 3) uint8 RGB array as a valid PNG using only Python stdlib zlib + struct."""
+    arr = np.ascontiguousarray(np.asarray(rgb_u8, dtype=np.uint8))
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected (H, W, 3) RGB uint8 array, got shape {arr.shape}.")
+    height, width, _ = arr.shape
+    if height <= 0 or width <= 0:
+        raise ValueError("Image dimensions must be positive.")
+
+    def _chunk(chunk_type: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(chunk_type)
+        crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    scanlines = np.empty((height, width * 3 + 1), dtype=np.uint8)
+    scanlines[:, 0] = 0
+    scanlines[:, 1:] = arr.reshape((height, width * 3))
+    compressed = zlib.compress(scanlines.tobytes(), level=6)
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", compressed)
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _yaw_diff_deg(a: float, b: float) -> float:
+    """Shortest angular difference in degrees between two yaw angles."""
+    return abs(((float(a) - float(b) + 180.0) % 360.0) - 180.0)
+
+
+def _maybe_retain_keyframe(
+    keyframes: list[dict[str, Any]],
+    candidate: dict[str, Any],
+    max_keyframes: int = 6,
+) -> None:
+    """Retain up to `max_keyframes` yaw-spread RGB+Depth keyframes in memory."""
+    if max_keyframes <= 0:
+        return
+    if not keyframes:
+        keyframes.append(candidate)
+        return
+
+    cand_yaw = float(candidate.get("pose_yaw_deg", 0.0))
+    cand_valid = int(candidate.get("valid_count", 0))
+    diffs = [_yaw_diff_deg(cand_yaw, float(kf.get("pose_yaw_deg", 0.0))) for kf in keyframes]
+    min_idx = int(np.argmin(diffs))
+    min_diff = float(diffs[min_idx])
+
+    if len(keyframes) < max_keyframes:
+        if min_diff >= 20.0:
+            keyframes.append(candidate)
+        elif cand_valid > int(keyframes[min_idx].get("valid_count", 0)) * 1.15:
+            keyframes[min_idx] = candidate
+        return
+
+    # Full buffer: replace only if candidate improves minimum pairwise yaw separation or upgrades a near-duplicate view
+    if min_diff < 12.0:
+        if cand_valid > int(keyframes[min_idx].get("valid_count", 0)) * 1.2:
+            keyframes[min_idx] = candidate
+        return
+
+    def _min_pairwise(yaws: list[float]) -> float:
+        best = 360.0
+        n = len(yaws)
+        for i in range(n):
+            for j in range(i + 1, n):
+                d = _yaw_diff_deg(yaws[i], yaws[j])
+                if d < best:
+                    best = d
+        return best
+
+    cur_yaws = [float(kf.get("pose_yaw_deg", 0.0)) for kf in keyframes]
+    base_sep = _min_pairwise(cur_yaws)
+    best_sep = base_sep
+    best_replace = -1
+    for i in range(len(keyframes)):
+        trial = list(cur_yaws)
+        trial[i] = cand_yaw
+        sep = _min_pairwise(trial)
+        if sep > best_sep + 2.0:
+            best_sep = sep
+            best_replace = i
+    if best_replace >= 0:
+        keyframes[best_replace] = candidate
+
+
+_FURNITURE_COLORS: dict[str, str] = {
+    "desk": "#00f0ff",
+    "table": "#22d3ee",
+    "coffee_table": "#ffb020",
+    "side_table": "#f59e0b",
+    "couch": "#60a5fa",
+    "bed": "#818cf8",
+    "chair": "#ff4d6d",
+    "bookshelf": "#c084fc",
+    "tv_console": "#38bdf8",
+    "tv": "#38bdf8",
+    "monitor": "#0ea5e9",
+    "cabinet": "#a78bfa",
+    "dresser": "#a78bfa",
+    "potted_plant": "#34d399",
+    "floor_lamp": "#fde047",
+    "lamp": "#fde047",
+    "door": "#94a3b8",
+    "laptop": "#8b5cf6",
+    "room_object": "#38bdf8",
+}
+
+_VISION_LABEL_CANONICAL: dict[str, str] = {
+    "couch": "couch",
+    "sofa": "couch",
+    "loveseat": "couch",
+    "sectional": "couch",
+    "chair": "chair",
+    "armchair": "chair",
+    "office chair": "chair",
+    "gaming chair": "chair",
+    "desk chair": "chair",
+    "stool": "chair",
+    "desk": "desk",
+    "workstation": "desk",
+    "table": "table",
+    "dining table": "table",
+    "coffee table": "coffee_table",
+    "coffee_table": "coffee_table",
+    "side table": "side_table",
+    "side_table": "side_table",
+    "nightstand": "side_table",
+    "end table": "side_table",
+    "bed": "bed",
+    "mattress": "bed",
+    "tv": "tv_console",
+    "television": "tv_console",
+    "tv stand": "tv_console",
+    "tv_console": "tv_console",
+    "media console": "tv_console",
+    "monitor": "monitor",
+    "computer monitor": "monitor",
+    "laptop": "laptop",
+    "bookshelf": "bookshelf",
+    "bookcase": "bookshelf",
+    "shelf": "bookshelf",
+    "shelves": "bookshelf",
+    "shelving": "bookshelf",
+    "cabinet": "cabinet",
+    "wardrobe": "cabinet",
+    "closet": "cabinet",
+    "dresser": "dresser",
+    "chest of drawers": "dresser",
+    "potted plant": "potted_plant",
+    "potted_plant": "potted_plant",
+    "plant": "potted_plant",
+    "houseplant": "potted_plant",
+    "lamp": "floor_lamp",
+    "floor lamp": "floor_lamp",
+    "floor_lamp": "floor_lamp",
+    "door": "door",
+}
+
+
+def _normalize_vision_label(raw_label: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9_ ]+", " ", str(raw_label or "").strip().lower())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return "room_object"
+    if cleaned in _VISION_LABEL_CANONICAL:
+        return _VISION_LABEL_CANONICAL[cleaned]
+    underscored = cleaned.replace(" ", "_")
+    if underscored in _VISION_LABEL_CANONICAL:
+        return _VISION_LABEL_CANONICAL[underscored]
+    for key, canon in _VISION_LABEL_CANONICAL.items():
+        if key in cleaned:
+            return canon
+    return "room_object"
+
+
+def _extract_perimeter_walls(
+    pts_leveled: np.ndarray,
+    floor_y: float = 0.0,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, float]]]:
+    """Detect architectural perimeter walls from vertical boundary points (y >= 0.45m)."""
+    pts = np.asarray(pts_leveled, dtype=np.float32).reshape(-1, 3)
+    if pts.shape[0] < 40:
+        return [], {}
+
+    hi_mask = (pts[:, 1] >= floor_y + 0.45) & (pts[:, 1] <= floor_y + 2.80)
+    hi_pts = pts[hi_mask]
+    if hi_pts.shape[0] < 40:
+        return [], {}
+
+    rx_min, rx_max = float(np.percentile(hi_pts[:, 0], 2)), float(np.percentile(hi_pts[:, 0], 98))
+    rz_min, rz_max = float(np.percentile(hi_pts[:, 2], 2)), float(np.percentile(hi_pts[:, 2], 98))
+    span_x = max(0.5, rx_max - rx_min)
+    span_z = max(0.5, rz_max - rz_min)
+
+    detected: dict[str, dict[str, float]] = {}
+
+    side_specs = (
+        ("wall_north", 2, 0, rz_min, +1.0, span_z, span_x),
+        ("wall_south", 2, 0, rz_max, -1.0, span_z, span_x),
+        ("wall_west", 0, 2, rx_min, +1.0, span_x, span_z),
+        ("wall_east", 0, 2, rx_max, -1.0, span_x, span_z),
+    )
+
+    for wall_id, norm_ax, tang_ax, edge_coord, inward_sign, norm_span, tang_span in side_specs:
+        # Tight outer perimeter band (~0.20..0.35m) so wall detection stays at the true room boundary
+        # and never drifts inward onto interior desks/couches.
+        band_depth = min(0.35, max(0.20, 0.10 * norm_span))
+        if inward_sign > 0:
+            in_band = (hi_pts[:, norm_ax] >= edge_coord - 0.15) & (hi_pts[:, norm_ax] <= edge_coord + band_depth)
+        else:
+            in_band = (hi_pts[:, norm_ax] <= edge_coord + 0.15) & (hi_pts[:, norm_ax] >= edge_coord - band_depth)
+
+        band_pts = hi_pts[in_band]
+        if band_pts.shape[0] < 25:
+            continue
+
+        # Locate the densest vertical plane along the normal axis inside the outer perimeter band
+        n_vals = band_pts[:, norm_ax]
+        b_lo = float(n_vals.min())
+        b_hi = float(n_vals.max())
+        n_bins = max(1, int(math.ceil((b_hi - b_lo) / 0.08)))
+        if n_bins == 1:
+            peak_coord = float(np.median(n_vals))
+        else:
+            hist, edges = np.histogram(n_vals, bins=n_bins, range=(b_lo, b_lo + n_bins * 0.08))
+            peak_idx = int(np.argmax(hist))
+            peak_coord = 0.5 * float(edges[peak_idx] + edges[peak_idx + 1])
+
+        plane_pts = hi_pts[np.abs(hi_pts[:, norm_ax] - peak_coord) <= 0.16]
+        if plane_pts.shape[0] < 25:
+            continue
+
+        t_vals = plane_pts[:, tang_ax]
+        t_min = float(np.percentile(t_vals, 2))
+        t_max = float(np.percentile(t_vals, 98))
+        wall_len = t_max - t_min
+        tall_y = float(np.percentile(plane_pts[:, 1], 90)) - floor_y
+
+        # Require real wall-scale tangent span and wall height so compact furniture near an open edge is NOT misread as a wall
+        min_req_len = max(1.15, 0.36 * tang_span)
+        if wall_len < min_req_len or tall_y < 1.00:
+            continue
+
+        coord = float(np.median(plane_pts[:, norm_ax]))
+        raw_h = float(np.percentile(plane_pts[:, 1], 95)) - floor_y
+        wall_height = round(float(np.clip(max(2.35, raw_h), 2.15, 2.85)), 3)
+
+        detected[wall_id] = {
+            "coord": coord,
+            "t_min": t_min,
+            "t_max": t_max,
+            "height": wall_height,
+        }
+
+    # Snap meeting corners cleanly to perpendicular walls so architectural shells close crisply
+    west = detected.get("wall_west")
+    east = detected.get("wall_east")
+    north = detected.get("wall_north")
+    south = detected.get("wall_south")
+
+    for horiz in (north, south):
+        if horiz is None:
+            continue
+        if west is not None:
+            horiz["t_min"] = west["coord"]
+        if east is not None:
+            horiz["t_max"] = east["coord"]
+
+    for vert in (west, east):
+        if vert is None:
+            continue
+        if north is not None:
+            vert["t_min"] = north["coord"]
+        if south is not None:
+            vert["t_max"] = south["coord"]
+
+    walls: list[dict[str, Any]] = []
+    for wid in ("wall_north", "wall_south", "wall_west", "wall_east"):
+        info = detected.get(wid)
+        if info is None:
+            continue
+        if wid in ("wall_north", "wall_south"):
+            start = [round(info["t_min"], 3), round(info["coord"], 3)]
+            end = [round(info["t_max"], 3), round(info["coord"], 3)]
+        else:
+            start = [round(info["coord"], 3), round(info["t_min"], 3)]
+            end = [round(info["coord"], 3), round(info["t_max"], 3)]
+        walls.append(
+            {
+                "id": wid,
+                "start": start,
+                "end": end,
+                "height": round(info["height"], 3),
+            }
+        )
+
+    return walls, detected
+
+
+def _strip_perimeter_wall_points(
+    pts_leveled: np.ndarray,
+    cols: np.ndarray,
+    wall_planes: dict[str, dict[str, float]],
+    floor_y: float = 0.0,
+    wall_margin_m: float = 0.25,
+    max_interior_y: float = 2.15,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Strip floor, ceiling (>2.15m), and outer perimeter wall bands (~0.25m) before interior furniture clustering."""
+    pts = np.asarray(pts_leveled, dtype=np.float32).reshape(-1, 3)
+    colors = np.asarray(cols, dtype=np.float32).reshape(-1, 3)
+    if pts.shape[0] == 0:
+        return pts, colors
+
+    keep = (pts[:, 1] >= floor_y + 0.15) & (pts[:, 1] <= floor_y + max_interior_y)
+
+    for wid, info in wall_planes.items():
+        coord = float(info["coord"])
+        t_min = float(info["t_min"]) - 0.25
+        t_max = float(info["t_max"]) + 0.25
+        if wid == "wall_north":
+            in_t = (pts[:, 0] >= t_min) & (pts[:, 0] <= t_max)
+            is_wall = (pts[:, 2] <= coord + wall_margin_m) & (in_t | (pts[:, 2] < coord))
+        elif wid == "wall_south":
+            in_t = (pts[:, 0] >= t_min) & (pts[:, 0] <= t_max)
+            is_wall = (pts[:, 2] >= coord - wall_margin_m) & (in_t | (pts[:, 2] > coord))
+        elif wid == "wall_west":
+            in_t = (pts[:, 2] >= t_min) & (pts[:, 2] <= t_max)
+            is_wall = (pts[:, 0] <= coord + wall_margin_m) & (in_t | (pts[:, 0] < coord))
+        elif wid == "wall_east":
+            in_t = (pts[:, 2] >= t_min) & (pts[:, 2] <= t_max)
+            is_wall = (pts[:, 0] >= coord - wall_margin_m) & (in_t | (pts[:, 0] > coord))
+        else:
+            continue
+        keep &= ~is_wall
+
+    return pts[keep], colors[keep]
+
+
+def _split_oversized_cluster(
+    c_pts: np.ndarray,
+    c_cols: np.ndarray,
+    floor_y: float = 0.0,
+    max_span: float = 2.2,
+    depth: int = 0,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Subdivide an oversized interior blob (>2.2m in both X and Z) around local density/height peaks."""
+    if c_pts.shape[0] < 40 or depth >= 2:
+        return [(c_pts, c_cols)]
+
+    x0, x1 = float(np.percentile(c_pts[:, 0], 2)), float(np.percentile(c_pts[:, 0], 98))
+    z0, z1 = float(np.percentile(c_pts[:, 2], 2)), float(np.percentile(c_pts[:, 2], 98))
+    dx = x1 - x0
+    dz = z1 - z0
+    if not ((dx > max_span and dz > max_span) or (max(dx, dz) > max_span and dx * dz > 3.8)):
+        return [(c_pts, c_cols)]
+
+    cell = 0.16
+    gw = max(4, int(math.ceil((x1 - x0) / cell)) + 1)
+    gh = max(4, int(math.ceil((z1 - z0) / cell)) + 1)
+    gx = np.clip(np.floor((c_pts[:, 0] - x0) / cell).astype(np.int32), 0, gw - 1)
+    gz = np.clip(np.floor((c_pts[:, 2] - z0) / cell).astype(np.int32), 0, gh - 1)
+
+    cnt = np.zeros((gh, gw), dtype=np.float64)
+    h_sum = np.zeros((gh, gw), dtype=np.float64)
+    np.add.at(cnt, (gz, gx), 1.0)
+    np.add.at(h_sum, (gz, gx), np.maximum(0.0, c_pts[:, 1] - floor_y))
+    mean_h = np.divide(h_sum, np.maximum(cnt, 1.0))
+    score = cnt * (0.45 + mean_h)
+
+    # 3x3 box smoothing to locate real furniture peaks rather than single-cell noise
+    padded = np.pad(score, 1, mode="constant", constant_values=0.0)
+    smooth = (
+        padded[:-2, :-2] + padded[:-2, 1:-1] + padded[:-2, 2:]
+        + padded[1:-1, :-2] + padded[1:-1, 1:-1] + padded[1:-1, 2:]
+        + padded[2:, :-2] + padded[2:, 1:-1] + padded[2:, 2:]
+    ) / 9.0
+
+    max_s = float(smooth.max())
+    peaks: list[tuple[float, float, float, float]] = []
+    if max_s > 0.0:
+        for r in range(gh):
+            r_lo, r_hi = max(0, r - 1), min(gh, r + 2)
+            for c in range(gw):
+                val = float(smooth[r, c])
+                if val < 0.22 * max_s:
+                    continue
+                c_lo, c_hi = max(0, c - 1), min(gw, c + 2)
+                if val >= float(smooth[r_lo:r_hi, c_lo:c_hi].max()) - 1e-9:
+                    px = x0 + (c + 0.5) * cell
+                    pz = z0 + (r + 0.5) * cell
+                    py = floor_y + float(mean_h[r, c])
+                    peaks.append((val, px, pz, py))
+
+    peaks.sort(key=lambda item: item[0], reverse=True)
+    target_k = max(2, min(6, int(round((dx * dz) / 1.5))))
+    selected: list[list[float]] = []
+    min_peak_dist = 0.85
+    for _, px, pz, py in peaks:
+        if all(math.hypot(px - sx, pz - sz) >= min_peak_dist for sx, sz, _ in selected):
+            selected.append([px, pz, py * 0.45])
+        if len(selected) >= target_k:
+            break
+
+    if len(selected) < 2:
+        # Deterministic quadrant seeding fallback when density is uniform across a large blob
+        xm = 0.5 * (x0 + x1)
+        zm = 0.5 * (z0 + z1)
+        ym = float(np.median(c_pts[:, 1])) * 0.45
+        selected = [
+            [x0 + 0.25 * dx, z0 + 0.25 * dz, ym],
+            [x0 + 0.75 * dx, z0 + 0.25 * dz, ym],
+            [x0 + 0.25 * dx, z0 + 0.75 * dz, ym],
+            [x0 + 0.75 * dx, z0 + 0.75 * dz, ym],
+        ]
+        # Keep only quadrants that actually contain points
+        if xm == x0 or zm == z0:
+            return [(c_pts, c_cols)]
+
+    feats = np.stack([c_pts[:, 0], c_pts[:, 2], (c_pts[:, 1] - floor_y) * 0.45], axis=1).astype(np.float64)
+    centroids = np.asarray(selected, dtype=np.float64)
+    k = centroids.shape[0]
+
+    labels = np.zeros(feats.shape[0], dtype=np.int32)
+    for _ in range(8):
+        dists = np.sum((feats[:, None, :] - centroids[None, :, :]) ** 2, axis=2)
+        labels = np.argmin(dists, axis=1).astype(np.int32)
+        new_centroids = centroids.copy()
+        for ci in range(k):
+            mask = labels == ci
+            if np.any(mask):
+                new_centroids[ci] = feats[mask].mean(axis=0)
+        if np.allclose(new_centroids, centroids, atol=1e-3):
+            break
+        centroids = new_centroids
+
+    results: list[tuple[np.ndarray, np.ndarray]] = []
+    for ci in range(k):
+        mask = labels == ci
+        if int(mask.sum()) < 15:
+            continue
+        sub_pts = c_pts[mask]
+        sub_cols = c_cols[mask]
+        results.extend(_split_oversized_cluster(sub_pts, sub_cols, floor_y=floor_y, max_span=max_span, depth=depth + 1))
+
+    return results if results else [(c_pts, c_cols)]
+
+
+def _classify_furniture_cluster(
+    c_pts: np.ndarray,
+    c_cols: np.ndarray,
+    floor_y: float = 0.0,
+) -> tuple[str, str]:
+    """Classify an interior 3D furniture cluster using height, footprint, aspect ratio, flat-top density, and color."""
+    x0 = float(np.percentile(c_pts[:, 0], 2))
+    x1 = float(np.percentile(c_pts[:, 0], 98))
+    z0 = float(np.percentile(c_pts[:, 2], 2))
+    z1 = float(np.percentile(c_pts[:, 2], 98))
+    y_top = float(np.percentile(c_pts[:, 1], 95))
+
+    dx = max(0.15, x1 - x0)
+    dz = max(0.15, z1 - z0)
+    h = max(0.15, y_top - floor_y)
+    long_side = max(dx, dz)
+    short_side = min(dx, dz)
+    aspect = long_side / max(0.08, short_side)
+    footprint = dx * dz
+    top_frac = float(np.mean(c_pts[:, 1] >= y_top - 0.12))
+
+    mean_rgb = c_cols.mean(axis=0) if c_cols.shape[0] > 0 else _DEFAULT_POINT_COLOR
+    is_greenish = bool(mean_rgb[1] > mean_rgb[0] * 1.15 and mean_rgb[1] > mean_rgb[2] * 1.12 and mean_rgb[1] > 0.22)
+
+    if h >= 1.35 and long_side <= 0.55 and footprint <= 0.25:
+        ftype = "floor_lamp"
+    elif 0.45 <= h <= 1.75 and long_side <= 0.72 and aspect <= 1.65 and is_greenish:
+        ftype = "potted_plant"
+    elif h >= 1.20 and short_side <= 0.78 and long_side >= 0.55:
+        ftype = "bookshelf"
+    elif h >= 1.15 and footprint >= 0.25:
+        ftype = "cabinet"
+    elif 0.35 <= h <= 0.95 and long_side >= 1.75 and short_side >= 1.10 and footprint >= 2.05:
+        ftype = "bed"
+    elif 0.60 <= h <= 1.12 and long_side >= 1.35 and 0.65 <= short_side <= 1.25 and aspect >= 1.45 and (top_frac < 0.38 or h >= 0.82):
+        ftype = "couch"
+    elif 0.62 <= h <= 0.92 and long_side >= 0.85 and 0.42 <= short_side <= 1.10 and footprint >= 0.40 and (top_frac >= 0.18 or aspect >= 1.25):
+        ftype = "desk"
+    elif 0.38 <= h <= 1.45 and long_side >= 1.05 and short_side <= 0.62 and aspect >= 1.85 and (h < 0.62 or h > 0.92 or top_frac < 0.18):
+        ftype = "tv_console"
+    elif 0.60 <= h <= 1.15 and footprint >= 0.50 and long_side >= 0.78:
+        ftype = "table"
+    elif 0.28 <= h <= 0.58 and footprint >= 0.30 and long_side >= 0.68:
+        ftype = "coffee_table"
+    elif 0.35 <= h <= 0.78 and 0.12 <= footprint < 0.48 and top_frac >= 0.24:
+        ftype = "side_table"
+    elif 0.52 <= h <= 1.32 and 0.32 <= long_side <= 0.92 and 0.32 <= short_side <= 0.88 and footprint >= 0.13:
+        ftype = "chair"
+    else:
+        ftype = "room_object"
+
+    return ftype, _FURNITURE_COLORS.get(ftype, "#38bdf8")
+
+
+def _place_virtual_laptop(
+    objects: list[dict[str, Any]],
+    occupancy_grid: dict[str, Any],
+    floor_y: float = 0.0,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Place virtual laptop on the best detected desk/table (or open floor fallback) and ensure laptop object exists."""
+    non_laptop_objs = [
+        o for o in objects
+        if str(o.get("id", "")) != "obj_virtual_laptop"
+        and str(o.get("name", "")).lower() != "laptop"
+    ]
+    detected_laptop = next(
+        (
+            o for o in objects
+            if str(o.get("id", "")) != "obj_virtual_laptop"
+            and str(o.get("furniture_type") or o.get("label") or "").lower() == "laptop"
+        ),
+        None,
+    )
+
+    preferred_types = {"desk", "table", "coffee_table", "side_table", "desk_or_table"}
+    table_candidates = [
+        obj for obj in non_laptop_objs
+        if str(obj.get("furniture_type") or obj.get("label") or "").lower() in preferred_types
+        or (
+            str(obj.get("furniture_type") or obj.get("label") or "").lower() not in ("wall", "door", "floor_lamp", "potted_plant")
+            and 0.48 <= float(obj["bbox_max"][1]) <= 1.05
+            and float(obj["dimensions"][0]) * float(obj["dimensions"][2]) >= 0.25
+        )
+    ]
+
+    if detected_laptop is not None:
+        base_y = float(detected_laptop["bbox_min"][1])
+        laptop_pose: dict[str, Any] = {
+            "position": [
+                round(float(detected_laptop["position"][0]), 3),
+                round(base_y, 3),
+                round(float(detected_laptop["position"][2]), 3),
+            ],
+            "yaw": 0.0,
+            "placed_on": detected_laptop.get("name", "detected_laptop"),
+        }
+    elif table_candidates:
+        def _table_score(obj: dict[str, Any]) -> float:
+            ftype = str(obj.get("furniture_type") or obj.get("label") or "").lower()
+            top_h = float(obj["bbox_max"][1])
+            area = float(obj["dimensions"][0]) * float(obj["dimensions"][2])
+            type_bonus = 3.0 if ftype == "desk" else (2.2 if ftype in ("table", "desk_or_table") else (1.2 if ftype in ("coffee_table", "side_table") else 0.0))
+            return type_bonus + min(area, 2.0) - abs(top_h - 0.76) * 2.5
+
+        best_table = max(table_candidates, key=_table_score)
+        top_y = float(best_table["bbox_max"][1])
+        laptop_pose = {
+            "position": [
+                round(float(best_table["position"][0]), 3),
+                round(top_y, 3),
+                round(float(best_table["position"][2]), 3),
+            ],
+            "yaw": 0.0,
+            "placed_on": best_table["name"],
+        }
+    else:
+        grid = occupancy_grid.get("grid") or []
+        width = int(occupancy_grid.get("width", 10))
+        height = int(occupancy_grid.get("height", 10))
+        if grid:
+            c0, r0 = world_to_grid(0.0, -0.9, occupancy_grid)
+            free_cell = find_nearest_free(c0, r0, grid, max_radius=max(width, height))
+            if free_cell is not None:
+                lx, lz = grid_to_world(free_cell[0], free_cell[1], occupancy_grid)
+            else:
+                lx, lz = 0.0, -0.9
+        else:
+            lx, lz = 0.0, -0.9
+        laptop_pose = {
+            "position": [round(float(lx), 3), round(float(floor_y + 0.75), 3), round(float(lz), 3)],
+            "yaw": 0.0,
+            "placed_on": "open_floor",
+        }
+
+    lx, ly, lz = laptop_pose["position"]
+    final_objects = list(non_laptop_objs)
+    final_objects.append(
+        {
+            "id": "obj_virtual_laptop",
+            "name": "laptop",
+            "label": "laptop",
+            "furniture_type": "laptop",
+            "position": [round(lx, 3), round(ly + 0.11, 3), round(lz, 3)],
+            "dimensions": [0.36, 0.22, 0.25],
+            "bbox_min": [round(lx - 0.18, 3), round(ly, 3), round(lz - 0.125, 3)],
+            "bbox_max": [round(lx + 0.18, 3), round(ly + 0.22, 3), round(lz + 0.125, 3)],
+            "confidence": 1.0,
+            "color": "#8b5cf6",
+        }
+    )
+    return laptop_pose, final_objects
+
+
+def _extract_interior_furniture_objects(
+    pts_leveled: np.ndarray,
+    cols: np.ndarray,
+    floor_y: float,
+    occupancy_grid: dict[str, Any],
+    wall_planes: dict[str, dict[str, float]],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Strip perimeter walls, cluster & split interior furniture, classify 3D geometry, and place laptop."""
+    int_pts, int_cols = _strip_perimeter_wall_points(
+        pts_leveled,
+        cols,
+        wall_planes,
+        floor_y=floor_y,
+        wall_margin_m=0.25,
+        max_interior_y=2.15,
+    )
+
+    resolution = float(occupancy_grid.get("resolution", 0.1))
+    min_x = float(occupancy_grid.get("origin_x", -3.0))
+    min_z = float(occupancy_grid.get("origin_z", -2.5))
+    width = int(occupancy_grid.get("width", 60))
+    height = int(occupancy_grid.get("height", 50))
+
+    objects: list[dict[str, Any]] = []
+    label_counts: dict[str, int] = {}
+
+    if int_pts.shape[0] > 0:
+        int_cols_idx = np.clip(np.floor((int_pts[:, 0] - min_x) / resolution).astype(np.int32), 0, width - 1)
+        int_rows_idx = np.clip(np.floor((int_pts[:, 2] - min_z) / resolution).astype(np.int32), 0, height - 1)
+        int_counts = np.zeros((height, width), dtype=np.int32)
+        np.add.at(int_counts, (int_rows_idx, int_cols_idx), 1)
+
+        int_mask = (int_counts >= 3).astype(np.uint8)
+        if int(int_mask.sum()) == 0:
+            int_mask = (int_counts >= 1).astype(np.uint8)
+
+        labels_2d, num_components = _connected_components_2d(int_mask)
+        if num_components > 0:
+            pt_labels = labels_2d[int_rows_idx, int_cols_idx]
+            for cid in range(1, num_components + 1):
+                mask_c = pt_labels == cid
+                if int(mask_c.sum()) < 12:
+                    continue
+                sub_clusters = _split_oversized_cluster(
+                    int_pts[mask_c],
+                    int_cols[mask_c],
+                    floor_y=floor_y,
+                    max_span=2.2,
+                )
+                for c_pts, c_cols in sub_clusters:
+                    if c_pts.shape[0] < 12:
+                        continue
+                    x0 = float(np.percentile(c_pts[:, 0], 2))
+                    x1 = float(np.percentile(c_pts[:, 0], 98))
+                    z0 = float(np.percentile(c_pts[:, 2], 2))
+                    z1 = float(np.percentile(c_pts[:, 2], 98))
+                    y_bot = float(np.percentile(c_pts[:, 1], 5))
+                    y_top = float(np.percentile(c_pts[:, 1], 95))
+
+                    y0 = floor_y if y_bot < floor_y + 0.35 else y_bot
+                    y1 = max(y0 + 0.15, y_top)
+
+                    dx = max(0.15, x1 - x0)
+                    dy = max(0.15, y1 - y0)
+                    dz = max(0.15, z1 - z0)
+                    cx_obj = 0.5 * (x0 + x1)
+                    cy_obj = 0.5 * (y0 + y1)
+                    cz_obj = 0.5 * (z0 + z1)
+
+                    ftype, color = _classify_furniture_cluster(c_pts, c_cols, floor_y=floor_y)
+                    label_counts[ftype] = label_counts.get(ftype, 0) + 1
+                    cnt = label_counts[ftype]
+                    if ftype == "room_object":
+                        obj_name = f"room_object_{cnt}"
+                    else:
+                        obj_name = ftype if cnt == 1 else f"{ftype}_{cnt}"
+
+                    objects.append(
+                        {
+                            "id": f"obj_{len(objects) + 1}_{obj_name}",
+                            "name": obj_name,
+                            "label": ftype,
+                            "furniture_type": ftype,
+                            "position": [round(cx_obj, 3), round(cy_obj, 3), round(cz_obj, 3)],
+                            "dimensions": [round(dx, 3), round(dy, 3), round(dz, 3)],
+                            "bbox_min": [round(x0, 3), round(y0, 3), round(z0, 3)],
+                            "bbox_max": [round(x1, 3), round(y1, 3), round(z1, 3)],
+                            "confidence": round(min(0.95, 0.65 + min(int(c_pts.shape[0]), 300) / 1000.0), 3),
+                            "color": color,
+                        }
+                    )
+
+    laptop_pose, final_objects = _place_virtual_laptop(objects, occupancy_grid, floor_y=floor_y)
+    return final_objects, laptop_pose
+
+
+def _parse_vision_detections_json(text: str) -> list[dict[str, Any]]:
+    """Parse VLM JSON detection response returning normalized [{label, box_2d}] items."""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+
+    candidates: list[str] = []
+    fenced = re.search(r"```(?:json)?\s*([\[\{].*?[\]\}])\s*```", raw, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        candidates.append(fenced.group(1))
+    candidates.append(raw)
+    arr_start = raw.find("[")
+    arr_end = raw.rfind("]")
+    if arr_start != -1 and arr_end > arr_start:
+        candidates.append(raw[arr_start : arr_end + 1])
+
+    parsed: Any = None
+    for cand in candidates:
+        try:
+            parsed = json.loads(cand)
+            break
+        except json.JSONDecodeError:
+            continue
+
+    items: list[Any] = []
+    if isinstance(parsed, list):
+        items = parsed
+    elif isinstance(parsed, dict):
+        for key in ("objects", "detections", "items", "results"):
+            if isinstance(parsed.get(key), list):
+                items = parsed[key]
+                break
+
+    cleaned: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or item.get("name") or item.get("category") or "").strip()
+        box = item.get("box_2d") or item.get("bbox") or item.get("box")
+        if not label or not isinstance(box, (list, tuple)) or len(box) < 4:
+            continue
+        try:
+            ymin, xmin, ymax, xmax = [float(v) for v in box[:4]]
+        except (TypeError, ValueError):
+            continue
+        if not all(math.isfinite(v) for v in (ymin, xmin, ymax, xmax)):
+            continue
+        # Support 0..1 normalized coordinates if a VLM returns [0, 1] instead of [0, 1000]
+        if max(abs(ymin), abs(xmin), abs(ymax), abs(xmax)) <= 1.05:
+            ymin, xmin, ymax, xmax = ymin * 1000.0, xmin * 1000.0, ymax * 1000.0, xmax * 1000.0
+        ymin = max(0.0, min(1000.0, ymin))
+        xmin = max(0.0, min(1000.0, xmin))
+        ymax = max(0.0, min(1000.0, ymax))
+        xmax = max(0.0, min(1000.0, xmax))
+        if ymax <= ymin + 5.0 or xmax <= xmin + 5.0:
+            continue
+        conf = float(item.get("confidence", 0.90)) if isinstance(item.get("confidence"), (int, float)) else 0.90
+        cleaned.append(
+            {
+                "label": _normalize_vision_label(label),
+                "raw_label": label,
+                "box_2d": [ymin, xmin, ymax, xmax],
+                "confidence": max(0.3, min(0.99, conf)),
+            }
+        )
+    return cleaned
+
+
+def _bbox_3d_iou(a_min: np.ndarray, a_max: np.ndarray, b_min: np.ndarray, b_max: np.ndarray) -> float:
+    inter_min = np.maximum(a_min, b_min)
+    inter_max = np.minimum(a_max, b_max)
+    inter_dims = np.maximum(0.0, inter_max - inter_min)
+    inter_vol = float(inter_dims[0] * inter_dims[1] * inter_dims[2])
+    if inter_vol <= 0.0:
+        return 0.0
+    vol_a = float(np.prod(np.maximum(1e-4, a_max - a_min)))
+    vol_b = float(np.prod(np.maximum(1e-4, b_max - b_min)))
+    return inter_vol / max(1e-6, vol_a + vol_b - inter_vol)
+
+
+def _ransac_level_floor_with_transform(
     points: np.ndarray,
     distance_threshold: float = 0.045,
     num_iterations: int = 250,
-) -> tuple[np.ndarray, float]:
-    """Pure-NumPy RANSAC dominant low-Y horizontal floor plane estimator & Y-leveler to floor_y = 0.0."""
+) -> tuple[np.ndarray, float, np.ndarray, float]:
+    """Pure-NumPy RANSAC floor plane estimator returning (leveled_pts, floor_y, rot_3x3, floor_offset_y)."""
     pts = np.asarray(points, dtype=np.float64).reshape(-1, 3)
     n_total = int(pts.shape[0])
+    ident = np.eye(3, dtype=np.float64)
     if n_total == 0:
-        return np.zeros((0, 3), dtype=np.float32), 0.0
+        return np.zeros((0, 3), dtype=np.float32), 0.0, ident, 0.0
 
     if n_total < 30:
         min_y = float(np.percentile(pts[:, 1], 5))
         shifted = pts.copy()
         shifted[:, 1] -= min_y
-        return shifted.astype(np.float32), 0.0
+        return shifted.astype(np.float32), 0.0, ident, min_y
 
     # Bias triplet sampling toward the lower portion of the point cloud so floor dominates over tabletops
     y_cut = float(np.percentile(pts[:, 1], 45))
@@ -972,13 +1756,27 @@ def _ransac_level_floor_numpy(
             leveled = pts @ rot.T
             floor_offset = float(np.median(leveled[inlier_mask, 1]))
             leveled[:, 1] -= floor_offset
-            return leveled.astype(np.float32), 0.0
+            return leveled.astype(np.float32), 0.0, rot, floor_offset
 
     # Fallback: simple low-percentile vertical shift
     min_y = float(np.percentile(pts[:, 1], 2))
     shifted = pts.copy()
     shifted[:, 1] -= min_y
-    return shifted.astype(np.float32), 0.0
+    return shifted.astype(np.float32), 0.0, ident, min_y
+
+
+def _ransac_level_floor_numpy(
+    points: np.ndarray,
+    distance_threshold: float = 0.045,
+    num_iterations: int = 250,
+) -> tuple[np.ndarray, float]:
+    """Pure-NumPy RANSAC dominant low-Y horizontal floor plane estimator & Y-leveler to floor_y = 0.0."""
+    leveled, floor_y, _, _ = _ransac_level_floor_with_transform(
+        points,
+        distance_threshold=distance_threshold,
+        num_iterations=num_iterations,
+    )
+    return leveled, floor_y
 
 
 def _connected_components_2d(mask: np.ndarray) -> tuple[np.ndarray, int]:
@@ -1176,6 +1974,9 @@ class RoomScanner:
         default_avatar_pose: dict[str, Any],
         floor_y: float = 0.0,
         max_web_points: int = 24000,
+        walls: Optional[list[dict[str, Any]]] = None,
+        level_transform: Optional[dict[str, Any]] = None,
+        detection_method: str = "geometric_3d",
     ) -> dict[str, Any]:
         """Persist all 5 required artifacts for a scan and mark it active."""
         scan_dir = self.scans_dir / scan_id
@@ -1217,18 +2018,23 @@ class RoomScanner:
             bmin = [-3.0, 0.0, -2.5]
             bmax = [3.0, 2.7, 2.5]
 
-        meta_payload = {
+        walls_list = list(walls or [])
+        meta_payload: dict[str, Any] = {
             "scan_id": scan_id,
             "name": name,
             "source": source,
             "created_at": _utc_now(),
+            "detection_method": detection_method,
             "bounds": {"min": bmin, "max": bmax},
             "floor_y": round(float(floor_y), 4),
             "default_avatar_pose": default_avatar_pose,
             "laptop_pose": laptop_pose,
             "point_count": int(web_pts.shape[0]),
+            "walls": walls_list,
             "objects": objects,
         }
+        if level_transform is not None:
+            meta_payload["level_transform"] = level_transform
         _atomic_write_json(objects_path, meta_payload)
         _atomic_write_json(self.active_file, {"scan_id": scan_id, "updated_at": _utc_now()})
 
@@ -1240,6 +2046,7 @@ class RoomScanner:
             "source": source,
             "point_count": int(web_pts.shape[0]),
             "object_count": len(objects),
+            "wall_count": len(walls_list),
             "laptop_pose": laptop_pose,
             "artifacts": {
                 "ply": str(ply_path),
@@ -1264,6 +2071,7 @@ class RoomScanner:
                 "points_accumulated": 0,
                 "points_chunks": [],
                 "colors_chunks": [],
+                "keyframes": [],
             }
         return {
             "ok": True,
@@ -1394,6 +2202,26 @@ class RoomScanner:
             pts_world = np.zeros((0, 3), dtype=np.float32)
             cols = np.zeros((0, 3), dtype=np.float32)
 
+        valid_count = int(v_idx.size)
+        keyframe_candidate: Optional[dict[str, Any]] = None
+        if valid_count > 0:
+            keyframe_candidate = {
+                "rgb_u8": rgb_u8.copy(),
+                "depth_u16": depth_u16.copy(),
+                "width": w,
+                "height": h,
+                "fx": fx_f,
+                "fy": fy_f,
+                "cx": cx_f,
+                "cy": cy_f,
+                "depth_scale": dscale_f,
+                "pose_yaw_deg": yaw_f,
+                "pose_pitch_deg": pitch_f,
+                "pose_roll_deg": roll_f,
+                "pose_xyz": pose_vec.tolist(),
+                "valid_count": valid_count,
+            }
+
         with self._ingest_lock:
             session = self._ingest_sessions.get(sid)
             if session is None:
@@ -1406,6 +2234,8 @@ class RoomScanner:
                 session["points_chunks"].append(pts_world)
                 session["colors_chunks"].append(cols)
                 session["points_accumulated"] += int(pts_world.shape[0])
+            if keyframe_candidate is not None:
+                _maybe_retain_keyframe(session["keyframes"], keyframe_candidate, max_keyframes=6)
             session["frame_count"] += 1
             frame_count = int(session["frame_count"])
             points_accumulated = int(session["points_accumulated"])
@@ -1417,14 +2247,61 @@ class RoomScanner:
             "points_accumulated": points_accumulated,
         }
 
+    def _save_ingest_keyframes(self, scan_id: str, keyframes: list[dict[str, Any]]) -> list[str]:
+        """Save up to 6 RGB PNG (pure-Python zlib+struct) + NPZ depth/pose keyframes to scans/<scan_id>/keyframes/."""
+        if not keyframes:
+            return []
+        kf_dir = self.scans_dir / scan_id / "keyframes"
+        kf_dir.mkdir(parents=True, exist_ok=True)
+        saved_files: list[str] = []
+        for idx, kf in enumerate(keyframes[:6]):
+            png_path = kf_dir / f"frame_{idx:02d}.png"
+            npz_path = kf_dir / f"frame_{idx:02d}.npz"
+            png_bytes = _encode_rgb_png(kf["rgb_u8"])
+            _atomic_write_bytes(png_path, png_bytes)
+            intrinsics = np.array(
+                [
+                    float(kf["width"]),
+                    float(kf["height"]),
+                    float(kf["fx"]),
+                    float(kf["fy"]),
+                    float(kf["cx"]),
+                    float(kf["cy"]),
+                    float(kf["depth_scale"]),
+                ],
+                dtype=np.float64,
+            )
+            pose_xyz = kf["pose_xyz"]
+            pose = np.array(
+                [
+                    float(kf["pose_yaw_deg"]),
+                    float(kf["pose_pitch_deg"]),
+                    float(kf["pose_roll_deg"]),
+                    float(pose_xyz[0]),
+                    float(pose_xyz[1]),
+                    float(pose_xyz[2]),
+                ],
+                dtype=np.float64,
+            )
+            with open(npz_path, "wb") as handle:
+                np.savez_compressed(
+                    handle,
+                    depth_u16=np.asarray(kf["depth_u16"], dtype=np.uint16),
+                    intrinsics=intrinsics,
+                    pose=pose,
+                )
+            saved_files.append(str(png_path))
+        return saved_files
+
     def _process_and_save_point_cloud(
         self,
         raw_pts: np.ndarray,
         raw_cols: np.ndarray,
         scan_name: str,
         source: str,
+        keyframes: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
-        """Pure-NumPy pipeline: filter finite points, voxel downsample, RANSAC floor level, occupancy, clustering & save."""
+        """Pure-NumPy pipeline: voxel downsample, RANSAC floor level, perimeter wall extraction, interior furniture separation & save."""
         pts_in = np.asarray(raw_pts, dtype=np.float32).reshape(-1, 3)
         cols_in = np.asarray(raw_cols, dtype=np.float32).reshape(-1, 3)
         if cols_in.shape[0] != pts_in.shape[0]:
@@ -1445,7 +2322,15 @@ class RoomScanner:
         pts_ds, cols_ds = _voxel_downsample_numpy(pts_in, cols_in, voxel_size=0.04, max_points=22000)
 
         # 2. Pure-NumPy RANSAC floor plane estimation & leveling so floor sits at floor_y = 0.0
-        pts_leveled, floor_y = _ransac_level_floor_numpy(pts_ds, distance_threshold=0.045, num_iterations=250)
+        pts_leveled, floor_y, level_rot, floor_offset_y = _ransac_level_floor_with_transform(
+            pts_ds,
+            distance_threshold=0.045,
+            num_iterations=250,
+        )
+        level_transform = {
+            "rotation": [[round(float(v), 6) for v in row] for row in level_rot.tolist()],
+            "floor_offset_y": round(float(floor_offset_y), 6),
+        }
 
         # 3. Build 2D occupancy grid (0.1m resolution, obstacle band 0.15m <= y <= 2.0m, 1-cell inflation)
         resolution = 0.1
@@ -1462,8 +2347,6 @@ class RoomScanner:
         obs_pts = pts_leveled[obs_mask]
 
         counts = np.zeros((height, width), dtype=np.int32)
-        obs_cols = np.zeros((0,), dtype=np.int32)
-        obs_rows = np.zeros((0,), dtype=np.int32)
         if obs_pts.shape[0] > 0:
             obs_cols = np.clip(np.floor((obs_pts[:, 0] - min_x) / resolution).astype(np.int32), 0, width - 1)
             obs_rows = np.clip(np.floor((obs_pts[:, 2] - min_z) / resolution).astype(np.int32), 0, height - 1)
@@ -1490,129 +2373,14 @@ class RoomScanner:
             "grid": inflated.tolist(),
         }
 
-        # 4. Pure-NumPy 2D connected-components labeling on raw obstacle mask for 3D semantic clusters
-        labels_2d, num_components = _connected_components_2d(raw_obs_mask)
-        objects: list[dict[str, Any]] = []
-        label_counts: dict[str, int] = {}
-
-        if num_components > 0 and obs_pts.shape[0] > 0:
-            pt_labels = labels_2d[obs_rows, obs_cols]
-            for cid in range(1, num_components + 1):
-                c_pts = obs_pts[pt_labels == cid]
-                if c_pts.shape[0] < 12:
-                    continue
-
-                x0 = float(np.percentile(c_pts[:, 0], 2))
-                x1 = float(np.percentile(c_pts[:, 0], 98))
-                z0 = float(np.percentile(c_pts[:, 2], 2))
-                z1 = float(np.percentile(c_pts[:, 2], 98))
-                y_bot = float(np.percentile(c_pts[:, 1], 5))
-                y_top = float(np.percentile(c_pts[:, 1], 95))
-
-                y0 = floor_y if y_bot < floor_y + 0.35 else y_bot
-                y1 = max(y0 + 0.15, y_top)
-
-                dx = max(0.15, x1 - x0)
-                dy = max(0.15, y1 - y0)
-                dz = max(0.15, z1 - z0)
-                cx_obj = 0.5 * (x0 + x1)
-                cy_obj = 0.5 * (y0 + y1)
-                cz_obj = 0.5 * (z0 + z1)
-
-                footprint = dx * dz
-                long_side = max(dx, dz)
-                short_side = min(dx, dz)
-                top_frac = float(np.mean(c_pts[:, 1] >= y1 - 0.10))
-
-                if y1 >= 1.60 and long_side >= 2.2 and short_side <= 0.50:
-                    base_label = "wall"
-                    color = "#64748b"
-                elif y1 >= 1.35 and footprint >= 0.12:
-                    base_label = "tall_shelf"
-                    color = "#c084fc"
-                elif (0.52 <= y1 <= 1.10 and footprint >= 0.30 and long_side >= 0.70) or (
-                    0.58 <= y1 <= 1.00 and footprint >= 0.22 and top_frac >= 0.30
-                ):
-                    base_label = "desk_or_table"
-                    color = "#00f0ff"
-                elif 0.35 <= y1 <= 1.35 and footprint >= 0.16:
-                    base_label = "seating"
-                    color = "#60a5fa"
-                else:
-                    base_label = "room_object"
-                    color = "#38bdf8"
-
-                label_counts[base_label] = label_counts.get(base_label, 0) + 1
-                cnt = label_counts[base_label]
-                if base_label == "room_object":
-                    obj_name = f"room_object_{cnt}"
-                else:
-                    obj_name = base_label if cnt == 1 else f"{base_label}_{cnt}"
-
-                objects.append(
-                    {
-                        "id": f"obj_{len(objects) + 1}_{obj_name}",
-                        "name": obj_name,
-                        "label": base_label,
-                        "position": [round(cx_obj, 3), round(cy_obj, 3), round(cz_obj, 3)],
-                        "dimensions": [round(dx, 3), round(dy, 3), round(dz, 3)],
-                        "bbox_min": [round(x0, 3), round(y0, 3), round(z0, 3)],
-                        "bbox_max": [round(x1, 3), round(y1, 3), round(z1, 3)],
-                        "confidence": round(min(0.95, 0.65 + min(int(c_pts.shape[0]), 300) / 1000.0), 3),
-                        "color": color,
-                    }
-                )
-
-        # 5. Place virtual laptop on the best table-height cluster, or fallback to nearest open floor spot
-        table_candidates = [
-            obj for obj in objects
-            if obj["label"] == "desk_or_table"
-            or (obj["label"] != "wall" and 0.48 <= float(obj["bbox_max"][1]) <= 1.10 and float(obj["dimensions"][0]) * float(obj["dimensions"][2]) >= 0.25)
-        ]
-        if table_candidates:
-            def _table_score(obj: dict[str, Any]) -> float:
-                top_h = float(obj["bbox_max"][1])
-                area = float(obj["dimensions"][0]) * float(obj["dimensions"][2])
-                is_table_bonus = 2.0 if obj["label"] == "desk_or_table" else 0.0
-                return is_table_bonus + min(area, 2.0) - abs(top_h - 0.76) * 2.5
-
-            best_table = max(table_candidates, key=_table_score)
-            top_y = float(best_table["bbox_max"][1])
-            laptop_pose: dict[str, Any] = {
-                "position": [
-                    round(float(best_table["position"][0]), 3),
-                    round(top_y, 3),
-                    round(float(best_table["position"][2]), 3),
-                ],
-                "yaw": 0.0,
-                "placed_on": best_table["name"],
-            }
-        else:
-            c0, r0 = world_to_grid(0.0, -0.9, occupancy_grid)
-            free_cell = find_nearest_free(c0, r0, occupancy_grid["grid"], max_radius=max(width, height))
-            if free_cell is not None:
-                lx, lz = grid_to_world(free_cell[0], free_cell[1], occupancy_grid)
-            else:
-                lx, lz = 0.0, -0.9
-            laptop_pose = {
-                "position": [round(float(lx), 3), round(float(floor_y + 0.75), 3), round(float(lz), 3)],
-                "yaw": 0.0,
-                "placed_on": "open_floor",
-            }
-
-        lx, ly, lz = laptop_pose["position"]
-        objects.append(
-            {
-                "id": "obj_virtual_laptop",
-                "name": "laptop",
-                "label": "laptop",
-                "position": [round(lx, 3), round(ly + 0.11, 3), round(lz, 3)],
-                "dimensions": [0.36, 0.22, 0.25],
-                "bbox_min": [round(lx - 0.18, 3), round(ly, 3), round(lz - 0.125, 3)],
-                "bbox_max": [round(lx + 0.18, 3), round(ly + 0.22, 3), round(lz + 0.125, 3)],
-                "confidence": 1.0,
-                "color": "#8b5cf6",
-            }
+        # 4. Extract architectural perimeter walls AND strip outer wall bands before clustering interior furniture
+        walls, wall_planes = _extract_perimeter_walls(pts_leveled, floor_y=floor_y)
+        objects, laptop_pose = _extract_interior_furniture_objects(
+            pts_leveled=pts_leveled,
+            cols=cols_ds,
+            floor_y=floor_y,
+            occupancy_grid=occupancy_grid,
+            wall_planes=wall_planes,
         )
 
         # Ensure default avatar spawn sits on a walkable open cell near the room center
@@ -1630,7 +2398,7 @@ class RoomScanner:
         if (self.scans_dir / scan_id).exists():
             scan_id = f"{base_id}_{uuid.uuid4().hex[:4]}"
 
-        return self._save_scan_artifacts(
+        result = self._save_scan_artifacts(
             scan_id=scan_id,
             name=scan_name,
             source=source,
@@ -1642,7 +2410,16 @@ class RoomScanner:
             default_avatar_pose=default_avatar_pose,
             floor_y=floor_y,
             max_web_points=22000,
+            walls=walls,
+            level_transform=level_transform,
+            detection_method="geometric_3d",
         )
+        if keyframes:
+            saved_kfs = self._save_ingest_keyframes(scan_id, keyframes)
+            result["keyframe_count"] = len(saved_kfs)
+            if isinstance(result.get("scene"), dict):
+                result["scene"]["keyframe_count"] = len(saved_kfs)
+        return result
 
     def import_point_cloud_file(
         self,
@@ -1730,12 +2507,382 @@ class RoomScanner:
             raw_cols=raw_cols,
             scan_name=scan_name,
             source="android_d435i",
+            keyframes=session.get("keyframes", []),
         )
         if not saved.get("ok"):
             return saved
         saved["frame_count"] = frame_count
         saved["ingest_id"] = sid
         return saved
+
+    def _list_saved_keyframes(self, scan_id: str) -> list[tuple[Path, Path]]:
+        """Return sorted list of (png_path, npz_path) keyframe pairs saved for `scan_id`."""
+        kf_dir = self.scans_dir / scan_id / "keyframes"
+        if not kf_dir.is_dir():
+            return []
+        pairs: list[tuple[Path, Path]] = []
+        for png_path in sorted(kf_dir.glob("frame_*.png")):
+            npz_path = png_path.with_suffix(".npz")
+            if npz_path.is_file():
+                pairs.append((png_path, npz_path))
+        return pairs
+
+    def reconstruct_scan(self, scan_id: Optional[str] = None) -> dict[str, Any]:
+        """Re-run improved perimeter wall extraction + separated 3D furniture clustering on an existing scan."""
+        sid = str(scan_id or self.get_active_scan_id() or "").strip()
+        if not sid:
+            return {"ok": False, "code": "no_active_scan", "error": "No active scan loaded."}
+
+        scan_dir = self.scans_dir / sid
+        objects_path = scan_dir / "scene_objects.json"
+        points_path = scan_dir / "scene_points.json"
+        occ_path = scan_dir / "occupancy_grid.json"
+        if not objects_path.is_file():
+            return {"ok": False, "code": "scan_not_found", "error": f"Scan '{sid}' not found."}
+
+        meta = json.loads(objects_path.read_text(encoding="utf-8"))
+        occupancy_grid = json.loads(occ_path.read_text(encoding="utf-8")) if occ_path.is_file() else {}
+        floor_y = float(meta.get("floor_y", 0.0))
+
+        pts = np.zeros((0, 3), dtype=np.float32)
+        cols = np.zeros((0, 3), dtype=np.float32)
+        if points_path.is_file():
+            pts_doc = json.loads(points_path.read_text(encoding="utf-8"))
+            raw_pos = pts_doc.get("positions") or []
+            raw_col = pts_doc.get("colors") or []
+            if len(raw_pos) >= 3:
+                pts = np.asarray(raw_pos, dtype=np.float32).reshape(-1, 3)
+            if len(raw_col) == len(raw_pos) and len(raw_col) >= 3:
+                cols = np.asarray(raw_col, dtype=np.float32).reshape(-1, 3)
+            elif pts.shape[0] > 0:
+                cols = np.broadcast_to(_DEFAULT_POINT_COLOR, (pts.shape[0], 3)).copy()
+        elif (scan_dir / "scene.ply").is_file():
+            pts, cols = _parse_ply_bytes((scan_dir / "scene.ply").read_bytes())
+
+        if pts.shape[0] == 0:
+            return {"ok": False, "code": "empty_point_cloud", "error": f"Scan '{sid}' has no point cloud data."}
+
+        if not occupancy_grid or not occupancy_grid.get("grid"):
+            occupancy_grid = self._build_occupancy_from_points(pts, resolution=0.1, floor_y=floor_y)
+            _atomic_write_json(occ_path, occupancy_grid)
+
+        walls, wall_planes = _extract_perimeter_walls(pts, floor_y=floor_y)
+        objects, laptop_pose = _extract_interior_furniture_objects(
+            pts_leveled=pts,
+            cols=cols,
+            floor_y=floor_y,
+            occupancy_grid=occupancy_grid,
+            wall_planes=wall_planes,
+        )
+
+        meta["walls"] = walls
+        meta["objects"] = objects
+        meta["laptop_pose"] = laptop_pose
+        meta["detection_method"] = "geometric_3d"
+        meta["updated_at"] = _utc_now()
+        _atomic_write_json(objects_path, meta)
+
+        return {
+            "ok": True,
+            "scan_id": sid,
+            "method": "geometric_3d",
+            "object_count": len(objects),
+            "wall_count": len(walls),
+            "objects": objects,
+            "walls": walls,
+            "laptop_pose": laptop_pose,
+            "scene": self.load_scene(sid),
+        }
+
+    async def detect_objects_with_vision(
+        self,
+        scan_id: str,
+        config: AppConfig,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
+    ) -> dict[str, Any]:
+        """Run AI Vision 2D detection on saved RGB+Depth keyframes and back-project exact 3D furniture boxes."""
+        sid = str(scan_id or self.get_active_scan_id() or "").strip()
+        if not sid:
+            return {"ok": False, "code": "no_active_scan", "error": "No active scan loaded."}
+
+        scan_dir = self.scans_dir / sid
+        objects_path = scan_dir / "scene_objects.json"
+        occ_path = scan_dir / "occupancy_grid.json"
+        points_path = scan_dir / "scene_points.json"
+        if not objects_path.is_file():
+            return {"ok": False, "code": "scan_not_found", "error": f"Scan '{sid}' not found."}
+
+        kf_pairs = self._list_saved_keyframes(sid)
+        # Lazy check to avoid circular top-level import with backend.agent
+        from backend.agent import _build_provider_headers, _chat_completions_url, is_non_chat_model
+
+        can_call_vision = (
+            len(kf_pairs) > 0
+            and config.mode == "openai_compatible"
+            and bool(config.base_url)
+            and bool(config.model_name)
+            and not is_non_chat_model(config.model_name)
+            and (bool(config.api_key) or is_local_endpoint(config.base_url))
+        )
+        if not can_call_vision:
+            return self.reconstruct_scan(sid)
+
+        # Select up to 4 evenly spaced keyframes
+        if len(kf_pairs) > 4:
+            pick = np.linspace(0, len(kf_pairs) - 1, 4, dtype=np.int64)
+            selected_pairs = [kf_pairs[int(i)] for i in pick]
+        else:
+            selected_pairs = kf_pairs
+
+        meta = json.loads(objects_path.read_text(encoding="utf-8"))
+        occupancy_grid = json.loads(occ_path.read_text(encoding="utf-8")) if occ_path.is_file() else {}
+        floor_y = float(meta.get("floor_y", 0.0))
+
+        # Load saved floor-leveling transform so back-projected camera points align exactly with leveled scene
+        lt = meta.get("level_transform")
+        if isinstance(lt, dict) and isinstance(lt.get("rotation"), list):
+            level_rot = np.asarray(lt["rotation"], dtype=np.float64).reshape(3, 3)
+            floor_offset_y = float(lt.get("floor_offset_y", 0.0))
+        else:
+            level_rot = np.eye(3, dtype=np.float64)
+            floor_offset_y = 0.0
+
+        endpoint = _chat_completions_url(config.base_url)
+        headers = _build_provider_headers(config)
+        vision_prompt = (
+            "Detect all real furniture and room objects visible in this indoor RGB camera photo. "
+            "Use ONLY labels from: couch, chair, desk, table, coffee_table, bed, tv, monitor, "
+            "laptop, bookshelf, cabinet, potted_plant, lamp, dresser, door, side_table. "
+            "Respond ONLY with a strict JSON array of objects, with 0..1000 normalized bounding boxes "
+            'in [ymin, xmin, ymax, xmax] order: [{"label": "desk", "box_2d": [320, 120, 780, 640]}]. '
+            "Return [] if no furniture is clearly visible."
+        )
+
+        raw_3d_detections: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(transport=transport, timeout=25.0) as client:
+            for png_path, npz_path in selected_pairs:
+                png_b64 = base64.b64encode(png_path.read_bytes()).decode("ascii")
+                payload = {
+                    "model": config.model_name,
+                    "temperature": 0.1,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": vision_prompt},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:image/png;base64,{png_b64}"},
+                                },
+                            ],
+                        }
+                    ],
+                }
+                try:
+                    resp = await client.post(endpoint, headers=headers, json=payload)
+                    if resp.status_code >= 400:
+                        continue
+                    body = resp.json()
+                except Exception:
+                    continue
+
+                choices = body.get("choices") or []
+                if not choices:
+                    continue
+                msg_content = (choices[0].get("message") or {}).get("content")
+                if isinstance(msg_content, list):
+                    text_parts = [str(p.get("text", "")) for p in msg_content if isinstance(p, dict)]
+                    text_content = "\n".join(text_parts)
+                else:
+                    text_content = str(msg_content or "")
+
+                dets_2d = _parse_vision_detections_json(text_content)
+                if not dets_2d:
+                    continue
+
+                with np.load(npz_path) as kf_data:
+                    depth_u16 = np.asarray(kf_data["depth_u16"], dtype=np.uint16)
+                    intr = np.asarray(kf_data["intrinsics"], dtype=np.float64).reshape(-1)
+                    pose = np.asarray(kf_data["pose"], dtype=np.float64).reshape(-1)
+
+                h_img, w_img = depth_u16.shape[:2]
+                fx, fy, cx, cy, depth_scale = float(intr[2]), float(intr[3]), float(intr[4]), float(intr[5]), float(intr[6])
+                yaw_deg, pitch_deg, roll_deg = float(pose[0]), float(pose[1]), float(pose[2])
+                pose_vec = np.array([float(pose[3]), float(pose[4]), float(pose[5])], dtype=np.float64)
+                cam_rot = _camera_rotation_matrix_yxz(yaw_deg, pitch_deg, roll_deg).astype(np.float64)
+
+                for det in dets_2d:
+                    ymin, xmin, ymax, xmax = det["box_2d"]
+                    py0 = max(0, min(h_img - 1, int(round(ymin / 1000.0 * h_img))))
+                    py1 = max(py0 + 1, min(h_img, int(round(ymax / 1000.0 * h_img))))
+                    px0 = max(0, min(w_img - 1, int(round(xmin / 1000.0 * w_img))))
+                    px1 = max(px0 + 1, min(w_img, int(round(xmax / 1000.0 * w_img))))
+
+                    # Inset slightly to avoid background wall leakage around box silhouette
+                    bh = py1 - py0
+                    bw = px1 - px0
+                    my = int(round(bh * 0.10)) if bh >= 10 else 0
+                    mx = int(round(bw * 0.10)) if bw >= 10 else 0
+                    iy0, iy1 = py0 + my, max(py0 + my + 1, py1 - my)
+                    ix0, ix1 = px0 + mx, max(px0 + mx + 1, px1 - mx)
+
+                    patch_z = depth_u16[iy0:iy1, ix0:ix1].astype(np.float64) * depth_scale
+                    valid_mask = np.isfinite(patch_z) & (patch_z >= 0.25) & (patch_z <= 4.5)
+                    vv, uu = np.nonzero(valid_mask)
+                    if vv.size < 8:
+                        continue
+
+                    z_vals = patch_z[vv, uu]
+                    z_med = float(np.median(z_vals))
+                    z_lo = max(0.25, float(np.percentile(z_vals, 15)) - 0.12)
+                    z_hi = min(4.5, min(float(np.percentile(z_vals, 85)) + 0.12, z_med + 0.55))
+                    inlier = (z_vals >= z_lo) & (z_vals <= z_hi)
+                    if int(inlier.sum()) < 6:
+                        inlier = np.ones_like(z_vals, dtype=bool)
+
+                    u_full = (uu[inlier] + ix0).astype(np.float64)
+                    v_full = (vv[inlier] + iy0).astype(np.float64)
+                    z_in = z_vals[inlier]
+
+                    x_cam = (u_full - cx) * z_in / fx
+                    y_cam = -(v_full - cy) * z_in / fy
+                    z_cam = -z_in
+                    pts_cam = np.stack([x_cam, y_cam, z_cam], axis=1)
+                    pts_world = (pts_cam @ cam_rot.T) + pose_vec[None, :]
+                    pts_leveled = pts_world @ level_rot.T
+                    pts_leveled[:, 1] -= floor_offset_y
+
+                    bx0 = float(np.percentile(pts_leveled[:, 0], 5))
+                    bx1 = float(np.percentile(pts_leveled[:, 0], 95))
+                    by0_raw = float(np.percentile(pts_leveled[:, 1], 5))
+                    by1_raw = float(np.percentile(pts_leveled[:, 1], 95))
+                    bz0 = float(np.percentile(pts_leveled[:, 2], 5))
+                    bz1 = float(np.percentile(pts_leveled[:, 2], 95))
+
+                    ftype = det["label"]
+                    if ftype not in ("laptop", "monitor") and by0_raw < floor_y + 0.35:
+                        by0 = floor_y
+                    else:
+                        by0 = max(floor_y, by0_raw)
+                    by1 = max(by0 + 0.15, by1_raw)
+
+                    raw_3d_detections.append(
+                        {
+                            "furniture_type": ftype,
+                            "bbox_min": np.array([bx0, by0, bz0], dtype=np.float64),
+                            "bbox_max": np.array([bx1, by1, bz1], dtype=np.float64),
+                            "confidence": float(det["confidence"]),
+                        }
+                    )
+
+        if not raw_3d_detections:
+            return self.reconstruct_scan(sid)
+
+        # Deduplicate overlapping multi-view 3D detections
+        merged_clusters: list[dict[str, Any]] = []
+        for det in raw_3d_detections:
+            ftype = det["furniture_type"]
+            bmin = det["bbox_min"]
+            bmax = det["bbox_max"]
+            center = 0.5 * (bmin + bmax)
+            matched: Optional[dict[str, Any]] = None
+            for cl in merged_clusters:
+                same_group = cl["furniture_type"] == ftype or (
+                    cl["furniture_type"] in ("desk", "table") and ftype in ("desk", "table")
+                )
+                if not same_group:
+                    continue
+                cl_center = 0.5 * (cl["bbox_min"] + cl["bbox_max"])
+                dist = float(np.linalg.norm(center - cl_center))
+                iou = _bbox_3d_iou(bmin, bmax, cl["bbox_min"], cl["bbox_max"])
+                if dist < 0.80 or iou >= 0.15:
+                    matched = cl
+                    break
+            if matched is None:
+                merged_clusters.append(
+                    {
+                        "furniture_type": ftype,
+                        "bbox_min": bmin.copy(),
+                        "bbox_max": bmax.copy(),
+                        "min_sum": bmin * det["confidence"],
+                        "max_sum": bmax * det["confidence"],
+                        "weight_sum": det["confidence"],
+                        "max_conf": det["confidence"],
+                    }
+                )
+            else:
+                matched["min_sum"] += bmin * det["confidence"]
+                matched["max_sum"] += bmax * det["confidence"]
+                matched["weight_sum"] += det["confidence"]
+                matched["max_conf"] = max(matched["max_conf"], det["confidence"])
+                matched["bbox_min"] = matched["min_sum"] / matched["weight_sum"]
+                matched["bbox_max"] = matched["max_sum"] / matched["weight_sum"]
+
+        label_counts: dict[str, int] = {}
+        objects: list[dict[str, Any]] = []
+        for cl in merged_clusters:
+            ftype = cl["furniture_type"]
+            bmin = cl["bbox_min"]
+            bmax = cl["bbox_max"]
+            dx = max(0.15, float(bmax[0] - bmin[0]))
+            dy = max(0.15, float(bmax[1] - bmin[1]))
+            dz = max(0.15, float(bmax[2] - bmin[2]))
+            pos = [
+                round(float(0.5 * (bmin[0] + bmax[0])), 3),
+                round(float(0.5 * (bmin[1] + bmax[1])), 3),
+                round(float(0.5 * (bmin[2] + bmax[2])), 3),
+            ]
+            label_counts[ftype] = label_counts.get(ftype, 0) + 1
+            cnt = label_counts[ftype]
+            obj_name = ftype if cnt == 1 else f"{ftype}_{cnt}"
+            objects.append(
+                {
+                    "id": f"obj_{len(objects) + 1}_{obj_name}",
+                    "name": obj_name,
+                    "label": ftype,
+                    "furniture_type": ftype,
+                    "position": pos,
+                    "dimensions": [round(dx, 3), round(dy, 3), round(dz, 3)],
+                    "bbox_min": [round(float(bmin[0]), 3), round(float(bmin[1]), 3), round(float(bmin[2]), 3)],
+                    "bbox_max": [round(float(bmax[0]), 3), round(float(bmax[1]), 3), round(float(bmax[2]), 3)],
+                    "confidence": round(float(cl["max_conf"]), 3),
+                    "color": _FURNITURE_COLORS.get(ftype, "#38bdf8"),
+                }
+            )
+
+        # Preserve existing walls or extract walls from point cloud if absent
+        walls = meta.get("walls")
+        if not isinstance(walls, list) or not walls:
+            if points_path.is_file():
+                pts_doc = json.loads(points_path.read_text(encoding="utf-8"))
+                raw_pos = pts_doc.get("positions") or []
+                if len(raw_pos) >= 3:
+                    pts_arr = np.asarray(raw_pos, dtype=np.float32).reshape(-1, 3)
+                    walls, _ = _extract_perimeter_walls(pts_arr, floor_y=floor_y)
+                else:
+                    walls = []
+            else:
+                walls = []
+
+        laptop_pose, final_objects = _place_virtual_laptop(objects, occupancy_grid, floor_y=floor_y)
+        meta["walls"] = walls
+        meta["objects"] = final_objects
+        meta["laptop_pose"] = laptop_pose
+        meta["detection_method"] = "ai_vision"
+        meta["updated_at"] = _utc_now()
+        _atomic_write_json(objects_path, meta)
+
+        return {
+            "ok": True,
+            "scan_id": sid,
+            "method": "ai_vision",
+            "object_count": len(final_objects),
+            "wall_count": len(walls),
+            "objects": final_objects,
+            "walls": walls,
+            "laptop_pose": laptop_pose,
+            "scene": self.load_scene(sid),
+        }
 
     def scan_realsense(
         self,
@@ -2278,6 +3425,7 @@ class RoomScanner:
                 "id": "obj_desk",
                 "name": "desk",
                 "label": "desk",
+                "furniture_type": "desk",
                 "position": [-1.5, 0.38, -1.85],
                 "dimensions": [1.9, 0.76, 0.8],
                 "bbox_min": [-2.45, 0.0, -2.25],
@@ -2289,6 +3437,7 @@ class RoomScanner:
                 "id": "obj_laptop",
                 "name": "laptop",
                 "label": "laptop",
+                "furniture_type": "laptop",
                 "position": [-0.95, 0.87, -1.78],
                 "dimensions": [0.36, 0.22, 0.25],
                 "bbox_min": [-1.13, 0.76, -1.905],
@@ -2300,6 +3449,7 @@ class RoomScanner:
                 "id": "obj_gaming_chair",
                 "name": "gaming_chair",
                 "label": "chair",
+                "furniture_type": "chair",
                 "position": [-1.55, 0.625, -0.95],
                 "dimensions": [0.6, 1.25, 0.6],
                 "bbox_min": [-1.85, 0.0, -1.25],
@@ -2311,6 +3461,7 @@ class RoomScanner:
                 "id": "obj_tv_console",
                 "name": "tv_console",
                 "label": "tv",
+                "furniture_type": "tv_console",
                 "position": [1.5, 0.725, -1.975],
                 "dimensions": [1.7, 1.45, 0.55],
                 "bbox_min": [0.65, 0.0, -2.25],
@@ -2322,6 +3473,7 @@ class RoomScanner:
                 "id": "obj_coffee_table",
                 "name": "coffee_table",
                 "label": "dining table",
+                "furniture_type": "coffee_table",
                 "position": [1.15, 0.225, 0.0],
                 "dimensions": [1.2, 0.45, 0.7],
                 "bbox_min": [0.55, 0.0, -0.35],
@@ -2333,6 +3485,7 @@ class RoomScanner:
                 "id": "obj_couch",
                 "name": "couch",
                 "label": "couch",
+                "furniture_type": "couch",
                 "position": [1.4, 0.44, 1.6],
                 "dimensions": [1.9, 0.88, 0.9],
                 "bbox_min": [0.45, 0.0, 1.15],
@@ -2344,6 +3497,7 @@ class RoomScanner:
                 "id": "obj_bookshelf",
                 "name": "bookshelf",
                 "label": "bookshelf",
+                "furniture_type": "bookshelf",
                 "position": [-2.6, 0.975, 0.95],
                 "dimensions": [0.44, 1.95, 1.4],
                 "bbox_min": [-2.82, 0.0, 0.25],
@@ -2355,6 +3509,7 @@ class RoomScanner:
                 "id": "obj_potted_plant",
                 "name": "potted_plant",
                 "label": "potted plant",
+                "furniture_type": "potted_plant",
                 "position": [-2.3, 0.675, 2.04],
                 "dimensions": [0.5, 1.35, 0.48],
                 "bbox_min": [-2.55, 0.0, 1.8],
@@ -2366,6 +3521,7 @@ class RoomScanner:
                 "id": "obj_floor_lamp",
                 "name": "floor_lamp",
                 "label": "floor lamp",
+                "furniture_type": "floor_lamp",
                 "position": [2.62, 0.925, -2.0],
                 "dimensions": [0.4, 1.85, 0.4],
                 "bbox_min": [2.42, 0.0, -2.2],
@@ -2373,6 +3529,13 @@ class RoomScanner:
                 "confidence": 0.93,
                 "color": "#fde047",
             },
+        ]
+
+        sample_walls: list[dict[str, Any]] = [
+            {"id": "wall_north", "start": [-2.96, -2.46], "end": [2.96, -2.46], "height": 2.65},
+            {"id": "wall_south", "start": [-2.96, 2.46], "end": [2.96, 2.46], "height": 2.45},
+            {"id": "wall_west", "start": [-2.96, -2.46], "end": [-2.96, 2.46], "height": 2.65},
+            {"id": "wall_east", "start": [2.96, -2.46], "end": [2.96, 2.46], "height": 2.65},
         ]
 
         # Build crisp 0.1m resolution 2D occupancy grid (60 x 50 covering x in [-3, 3], z in [-2.5, 2.5])
@@ -2428,6 +3591,8 @@ class RoomScanner:
             laptop_pose=laptop_pose,
             default_avatar_pose=default_avatar_pose,
             floor_y=0.0,
+            walls=sample_walls,
+            detection_method="sample_room",
         )
 
     def get_active_scan_id(self) -> Optional[str]:
@@ -2528,12 +3693,15 @@ class RoomScanner:
             "name": str(meta.get("name") or sid),
             "source": str(meta.get("source") or "unknown"),
             "created_at": str(meta.get("created_at") or ""),
+            "detection_method": str(meta.get("detection_method") or "geometric_3d"),
             "bounds": meta.get("bounds"),
             "floor_y": float(meta.get("floor_y", 0.0)),
             "default_avatar_pose": meta.get("default_avatar_pose") or {"position": [0.0, 0.0, 1.4], "yaw": 0.0},
             "laptop_pose": meta.get("laptop_pose") or {"position": [0.0, 0.75, 0.0], "yaw": 0.0, "placed_on": "default"},
             "point_count": int(points.get("count", meta.get("point_count", 0))),
+            "walls": meta.get("walls", []),
             "objects": meta.get("objects", []),
+            "keyframe_count": len(self._list_saved_keyframes(sid)),
             "occupancy_grid": occupancy,
             "points": points,
             "artifacts": {

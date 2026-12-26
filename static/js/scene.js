@@ -162,6 +162,8 @@
       this._contextLost = false;
       this.floorY = 0;
       this.agentState = 'idle';
+      this.renderMode = 'architectural';
+      this.personaLabel = 'ROOMTWIN SWARM';
       this._personaColorHex = 0x00f0ff;
       this._personaColorCurrent = null;
       this._personaColorTarget = null;
@@ -174,6 +176,14 @@
       this.cameraMode = 'free';
       this.placementMode = false;
       this.gridVisible = false;
+
+      // Architectural room shell & point cloud material refs
+      this._roomWallMats = [];
+      this._roomTrimMats = [];
+      this._roomFloorSlab = null;
+      this._roomFloorGrid = null;
+      this._pointCloudMat = null;
+      this._walls2D = [];
 
       // Room spatial metadata
       this._roomBounds = {
@@ -384,27 +394,28 @@
 
         this.scene = new THREE.Scene();
         this.scene.background = new THREE.Color(0x040814);
-        this.scene.fog = new THREE.FogExp2(0x040814, 0.036);
+        this.scene.fog = new THREE.FogExp2(0x040814, 0.022);
 
         this.camera = new THREE.PerspectiveCamera(50, w / Math.max(1, h), 0.05, 80);
 
         // Lighting
-        const hemi = new THREE.HemisphereLight(0x88d8ff, 0x0b1224, 0.95);
+        const hemi = new THREE.HemisphereLight(0xa6e1ff, 0x0e1a30, 1.12);
         this.scene.add(hemi);
 
-        const dir = new THREE.DirectionalLight(0xeef8ff, 0.85);
-        dir.position.set(4.5, 8.0, 5.0);
+        const dir = new THREE.DirectionalLight(0xf0f9ff, 0.95);
+        dir.position.set(4.5, 8.5, 5.0);
         this.scene.add(dir);
 
-        const cyanRim = new THREE.PointLight(0x00f0ff, 1.0, 14);
+        const cyanRim = new THREE.PointLight(0x00f0ff, 1.1, 16);
         cyanRim.position.set(-3.5, 2.8, 3.0);
         this.scene.add(cyanRim);
 
-        const violetRim = new THREE.PointLight(0x8b5cf6, 0.85, 14);
+        const violetRim = new THREE.PointLight(0x8b5cf6, 0.9, 16);
         violetRim.position.set(3.5, 2.4, -3.2);
         this.scene.add(violetRim);
 
         // Dynamic groups
+        this.roomShellGroup = new THREE.Group();
         this.pointCloudGroup = new THREE.Group();
         this.objectsGroup = new THREE.Group();
         this.gridOverlayGroup = new THREE.Group();
@@ -412,6 +423,7 @@
         this.pathGroup = new THREE.Group();
         this.highlightRingGroup = new THREE.Group();
 
+        this.scene.add(this.roomShellGroup);
         this.scene.add(this.pointCloudGroup);
         this.scene.add(this.objectsGroup);
         this.scene.add(this.gridOverlayGroup);
@@ -483,46 +495,83 @@
       root.rotation.y = this._avatarYaw;
 
       const armorMat = new THREE.MeshStandardMaterial({
-        color: 0x101e38,
-        metalness: 0.55,
-        roughness: 0.35
+        color: 0x162b4f,
+        emissive: 0x0a2448,
+        emissiveIntensity: 0.65,
+        metalness: 0.48,
+        roughness: 0.30,
+        transparent: true,
+        opacity: 0.90
       });
       const cyanGlowMat = new THREE.MeshBasicMaterial({
         color: 0x00f0ff,
         transparent: true,
-        opacity: 0.92
+        opacity: 0.96
+      });
+      const innerCoreMat = new THREE.MeshBasicMaterial({
+        color: 0x00f0ff,
+        transparent: true,
+        opacity: 0.56
       });
       const wireMat = new THREE.MeshBasicMaterial({
         color: 0x00f0ff,
         wireframe: true,
         transparent: true,
-        opacity: 0.28
+        opacity: 0.48
       });
 
+      this._avatarArmorMat = armorMat;
       this._avatarAccentMat = cyanGlowMat;
+      this._avatarInnerCoreMat = innerCoreMat;
       this._avatarWireMat = wireMat;
 
-      // Ground telemetry ring
+      // Subtle luminous floor glow disc underneath avatar
+      const floorGlowDisc = new THREE.Mesh(
+        new THREE.CircleGeometry(0.46, 36),
+        new THREE.MeshBasicMaterial({
+          color: 0x00f0ff,
+          transparent: true,
+          opacity: 0.16,
+          depthWrite: false,
+          side: THREE.DoubleSide
+        })
+      );
+      floorGlowDisc.rotation.x = -Math.PI / 2;
+      floorGlowDisc.position.y = 0.008;
+      root.add(floorGlowDisc);
+      this._avatarFloorGlow = floorGlowDisc;
+
+      // Ground telemetry ring (crisp inner ring)
       const groundRing = new THREE.Mesh(
-        new THREE.TorusGeometry(0.32, 0.014, 10, 40),
-        new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.72 })
+        new THREE.TorusGeometry(0.34, 0.018, 10, 44),
+        new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.90 })
       );
       groundRing.rotation.x = Math.PI / 2;
-      groundRing.position.y = 0.015;
+      groundRing.position.y = 0.016;
       root.add(groundRing);
       this._avatarGroundRing = groundRing;
 
+      // Pulsing outer floor beacon ring so agent stands out unmistakably anywhere in the room
+      const beaconRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.48, 0.014, 10, 48),
+        new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.58 })
+      );
+      beaconRing.rotation.x = Math.PI / 2;
+      beaconRing.position.y = 0.014;
+      root.add(beaconRing);
+      this._avatarBeaconRing = beaconRing;
+
       // Radar pulse ring for planning_path
       const radarRing = new THREE.Mesh(
-        new THREE.TorusGeometry(0.35, 0.012, 8, 40),
+        new THREE.TorusGeometry(0.35, 0.014, 8, 40),
         new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.0 })
       );
       radarRing.rotation.x = Math.PI / 2;
-      radarRing.position.y = 0.02;
+      radarRing.position.y = 0.022;
       root.add(radarRing);
       this._avatarRadarRing = radarRing;
 
-      // Body group (allows subtle vertical bobbing during stride/idle)
+      // Body group (allows subtle vertical bobbing during stride/idle; ~1.72m tall grounded at y=0)
       const bodyGroup = new THREE.Group();
       root.add(bodyGroup);
       this._avatarBody = bodyGroup;
@@ -536,7 +585,7 @@
         thigh.position.y = -0.21;
         hip.add(thigh);
 
-        const knee = new THREE.Mesh(new THREE.SphereGeometry(0.058, 10, 8), cyanGlowMat);
+        const knee = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), cyanGlowMat);
         knee.position.y = -0.42;
         hip.add(knee);
 
@@ -548,8 +597,8 @@
         boot.position.set(0, -0.80, 0.035);
         hip.add(boot);
 
-        const bootSole = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.016, 0.195), cyanGlowMat);
-        bootSole.position.set(0, -0.832, 0.035);
+        const bootSole = new THREE.Mesh(new THREE.BoxGeometry(0.118, 0.018, 0.198), cyanGlowMat);
+        bootSole.position.set(0, -0.831, 0.035);
         hip.add(bootSole);
 
         return hip;
@@ -560,7 +609,7 @@
       bodyGroup.add(this._leftLeg, this._rightLeg);
 
       // Pelvis
-      const pelvis = new THREE.Mesh(new THREE.BoxGeometry(0.30, 0.12, 0.18), armorMat);
+      const pelvis = new THREE.Mesh(new THREE.BoxGeometry(0.31, 0.12, 0.18), armorMat);
       pelvis.position.y = 0.88;
       bodyGroup.add(pelvis);
 
@@ -574,14 +623,19 @@
       chest.position.y = 0.24;
       torsoGroup.add(chest);
 
-      const chestWire = new THREE.Mesh(new THREE.BoxGeometry(0.385, 0.485, 0.235), wireMat);
+      // Luminous inner torso core for unmistakable holographic presence
+      const innerTorsoCore = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.34, 0.14), innerCoreMat);
+      innerTorsoCore.position.y = 0.24;
+      torsoGroup.add(innerTorsoCore);
+
+      const chestWire = new THREE.Mesh(new THREE.BoxGeometry(0.395, 0.495, 0.245), wireMat);
       chestWire.position.y = 0.24;
       torsoGroup.add(chestWire);
 
-      // Glowing chest core
-      const core = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.058, 0.025, 16), cyanGlowMat);
+      // Glowing chest emblem core
+      const core = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.068, 0.028, 18), cyanGlowMat);
       core.rotation.x = Math.PI / 2;
-      core.position.set(0, 0.28, 0.112);
+      core.position.set(0, 0.28, 0.114);
       torsoGroup.add(core);
       this._avatarCore = core;
 
@@ -590,7 +644,7 @@
         const shoulder = new THREE.Group();
         shoulder.position.set(xOffset, 0.42, 0);
 
-        const joint = new THREE.Mesh(new THREE.SphereGeometry(0.056, 10, 8), cyanGlowMat);
+        const joint = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), cyanGlowMat);
         shoulder.add(joint);
 
         const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.044, 0.28, 10), armorMat);
@@ -605,7 +659,7 @@
         fore.position.y = -0.13;
         elbow.add(fore);
 
-        const wrist = new THREE.Mesh(new THREE.TorusGeometry(0.042, 0.008, 8, 16), cyanGlowMat);
+        const wrist = new THREE.Mesh(new THREE.TorusGeometry(0.045, 0.009, 8, 16), cyanGlowMat);
         wrist.rotation.x = Math.PI / 2;
         wrist.position.y = -0.25;
         elbow.add(wrist);
@@ -623,9 +677,9 @@
       this._rightArm = rightArm;
       torsoGroup.add(leftArm.shoulder, rightArm.shoulder);
 
-      // Head group
+      // Head group (~1.72m top of crown)
       const headGroup = new THREE.Group();
-      headGroup.position.set(0, 0.56, 0);
+      headGroup.position.set(0, 0.54, 0);
       torsoGroup.add(headGroup);
       this._avatarHead = headGroup;
 
@@ -633,19 +687,24 @@
       neck.position.y = -0.02;
       headGroup.add(neck);
 
-      const skull = new THREE.Mesh(new THREE.SphereGeometry(0.135, 16, 14), armorMat);
-      skull.scale.set(0.95, 1.08, 1.02);
-      skull.position.y = 0.11;
+      const skull = new THREE.Mesh(new THREE.SphereGeometry(0.132, 16, 14), armorMat);
+      skull.scale.set(0.95, 1.06, 1.02);
+      skull.position.y = 0.105;
       headGroup.add(skull);
 
-      const skullWire = new THREE.Mesh(new THREE.SphereGeometry(0.146, 12, 10), wireMat);
-      skullWire.scale.set(0.95, 1.08, 1.02);
-      skullWire.position.y = 0.11;
+      // Luminous inner head core
+      const headCore = new THREE.Mesh(new THREE.SphereGeometry(0.095, 12, 10), innerCoreMat);
+      headCore.position.y = 0.105;
+      headGroup.add(headCore);
+
+      const skullWire = new THREE.Mesh(new THREE.SphereGeometry(0.148, 12, 10), wireMat);
+      skullWire.scale.set(0.95, 1.06, 1.02);
+      skullWire.position.y = 0.105;
       headGroup.add(skullWire);
 
-      // Glowing visor
-      const visor = new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.052, 0.06), cyanGlowMat);
-      visor.position.set(0, 0.135, 0.11);
+      // Crisp animated glowing visor
+      const visor = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.056, 0.064), cyanGlowMat);
+      visor.position.set(0, 0.132, 0.108);
       headGroup.add(visor);
       this._avatarVisor = visor;
 
@@ -659,9 +718,9 @@
         const barMat = new THREE.MeshBasicMaterial({
           color: 0x00f0ff,
           transparent: true,
-          opacity: 0.85
+          opacity: 0.92
         });
-        const bar = new THREE.Mesh(new THREE.BoxGeometry(0.016, 0.012, 0.012), barMat);
+        const bar = new THREE.Mesh(new THREE.BoxGeometry(0.017, 0.013, 0.013), barMat);
         bar.position.x = i * 0.024;
         mouthGroup.add(bar);
         this._mouthBars.push(bar);
@@ -669,21 +728,21 @@
 
       // Rotating Thinking Halo Rings
       const haloGroup = new THREE.Group();
-      haloGroup.position.set(0, 0.30, 0);
+      haloGroup.position.set(0, 0.29, 0);
       headGroup.add(haloGroup);
       this._haloGroup = haloGroup;
 
       const haloOuter = new THREE.Mesh(
-        new THREE.TorusGeometry(0.20, 0.008, 8, 36),
-        new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.72 })
+        new THREE.TorusGeometry(0.21, 0.01, 8, 36),
+        new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.85 })
       );
       haloOuter.rotation.x = Math.PI / 2;
       haloGroup.add(haloOuter);
       this._haloOuter = haloOuter;
 
       const haloInner = new THREE.Mesh(
-        new THREE.TorusGeometry(0.14, 0.007, 8, 28),
-        new THREE.MeshBasicMaterial({ color: 0x8b5cf6, transparent: true, opacity: 0.65 })
+        new THREE.TorusGeometry(0.145, 0.008, 8, 28),
+        new THREE.MeshBasicMaterial({ color: 0x8b5cf6, transparent: true, opacity: 0.75 })
       );
       haloInner.rotation.x = Math.PI / 2.6;
       haloGroup.add(haloInner);
@@ -696,22 +755,75 @@
       const beamMat = new THREE.MeshBasicMaterial({
         color: 0xffb020,
         transparent: true,
-        opacity: 0.24,
+        opacity: 0.28,
         side: THREE.DoubleSide,
         wireframe: true
       });
       this._inspectBeam = new THREE.Mesh(beamGeo, beamMat);
-      this._inspectBeam.position.set(0, 0.135, 0.14);
+      this._inspectBeam.position.set(0, 0.132, 0.14);
       this._inspectBeam.visible = false;
       headGroup.add(this._inspectBeam);
 
-      // Subtle avatar point light
-      this._avatarLight = new THREE.PointLight(0x00f0ff, 0.65, 3.2);
+      // Floating Persona Nameplate Badge above the avatar's head
+      this._nameplateCanvas = document.createElement('canvas');
+      this._nameplateCanvas.width = 512;
+      this._nameplateCanvas.height = 128;
+      this._nameplateTexture = new THREE.CanvasTexture(this._nameplateCanvas);
+      this._nameplateTexture.minFilter = THREE.LinearFilter;
+      const nameplateMat = new THREE.SpriteMaterial({
+        map: this._nameplateTexture,
+        transparent: true,
+        depthTest: false
+      });
+      this._avatarNameplate = new THREE.Sprite(nameplateMat);
+      this._avatarNameplate.position.set(0, 2.06, 0);
+      this._avatarNameplate.scale.set(1.12, 0.28, 1);
+      this._avatarNameplate.renderOrder = 30;
+      root.add(this._avatarNameplate);
+      this._redrawAvatarNameplate();
+
+      // Avatar holographic aura light
+      this._avatarLight = new THREE.PointLight(0x00f0ff, 1.15, 4.6);
       this._avatarLight.position.set(0, 1.35, 0.25);
       root.add(this._avatarLight);
 
       this.avatarGroup = root;
       this.scene.add(this.avatarGroup);
+    }
+
+    _redrawAvatarNameplate() {
+      if (!this._nameplateCanvas || !this._nameplateTexture) return;
+      const canvas = this._nameplateCanvas;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const accent = hexToCss(this._personaColorHex);
+      const text = String(this.personaLabel || 'ROOMTWIN SWARM').toUpperCase().slice(0, 26);
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Pill backdrop with glowing persona accent border
+      ctx.fillStyle = 'rgba(5, 13, 30, 0.90)';
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 5;
+      drawRoundedRect(ctx, 18, 22, 476, 84, 42);
+      ctx.fill();
+      ctx.stroke();
+
+      // Inner accent dot on left
+      ctx.fillStyle = accent;
+      ctx.beginPath();
+      ctx.arc(62, 64, 12, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Persona label text
+      ctx.fillStyle = '#f0faff';
+      ctx.font = 'bold 34px "Segoe UI", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(text, 272, 65);
+
+      this._nameplateTexture.needsUpdate = true;
     }
 
     _buildVirtualLaptop() {
@@ -1501,6 +1613,56 @@
         ctx.stroke();
       }
 
+      // 2b. Architectural Room Footprint & Walls (2D Tactical Map)
+      const mode2D = this.renderMode || 'architectural';
+      const b2d = this._roomBounds;
+      if (mode2D !== 'points') {
+        const tlRoom = this._worldToScreen2D(b2d.minX, b2d.minZ);
+        const brRoom = this._worldToScreen2D(b2d.maxX, b2d.maxZ);
+        const rw = Math.max(8, brRoom.x - tlRoom.x);
+        const rh = Math.max(8, brRoom.y - tlRoom.y);
+        ctx.save();
+        ctx.fillStyle = mode2D === 'architectural'
+          ? 'rgba(13, 27, 52, 0.78)'
+          : 'rgba(13, 27, 52, 0.50)';
+        ctx.fillRect(tlRoom.x, tlRoom.y, rw, rh);
+        ctx.restore();
+      }
+
+      if (Array.isArray(this._walls2D) && this._walls2D.length > 0) {
+        ctx.save();
+        ctx.lineCap = 'round';
+        // Outer cyan wall glow
+        ctx.strokeStyle = mode2D === 'points'
+          ? 'rgba(0, 240, 255, 0.25)'
+          : 'rgba(0, 240, 255, 0.34)';
+        ctx.lineWidth = mode2D === 'points' ? 2 : 7;
+        for (let i = 0; i < this._walls2D.length; i++) {
+          const wl = this._walls2D[i];
+          const p1 = this._worldToScreen2D(wl.x1, wl.z1);
+          const p2 = this._worldToScreen2D(wl.x2, wl.z2);
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.stroke();
+        }
+        // Crisp architectural wall core stroke
+        ctx.strokeStyle = mode2D === 'points'
+          ? 'rgba(56, 189, 248, 0.45)'
+          : '#00f0ff';
+        ctx.lineWidth = mode2D === 'points' ? 1.2 : 2.6;
+        for (let i = 0; i < this._walls2D.length; i++) {
+          const wl = this._walls2D[i];
+          const p1 = this._worldToScreen2D(wl.x1, wl.z1);
+          const p2 = this._worldToScreen2D(wl.x2, wl.z2);
+          ctx.beginPath();
+          ctx.moveTo(p1.x, p1.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
       // 3. 2D Occupancy Grid overlay when toggled
       if (this.gridVisible && this._occ2D && this._occ2D.canvas) {
         const o = this._occ2D;
@@ -1514,16 +1676,20 @@
         ctx.restore();
       }
 
-      // 4. Colored 3D Room Point Cloud (top-down X/Z projection)
+      // 4. Colored 3D Room Point Cloud (top-down X/Z projection, scaled by renderMode)
       if (this._points2D && this._points2D.count > 0) {
         const pts = this._points2D;
-        const ptSize = clamp(v.zoom * 0.044, 1.8, 5.5);
+        const ptAlpha = mode2D === 'architectural' ? 0.16 : (mode2D === 'hybrid' ? 0.55 : 0.95);
+        const ptFactor = mode2D === 'architectural' ? 0.024 : (mode2D === 'hybrid' ? 0.034 : 0.044);
+        const ptSize = clamp(v.zoom * ptFactor, 1.3, 5.5);
         const halfPt = ptSize * 0.5;
         const xs = pts.x;
         const zs = pts.z;
         const cols = pts.colors;
         const n = pts.count;
 
+        ctx.save();
+        ctx.globalAlpha = ptAlpha;
         for (let i = 0; i < n; i++) {
           const sx = W * 0.5 + (xs[i] - v.centerX) * v.zoom;
           const sy = H * 0.5 + (zs[i] - v.centerZ) * v.zoom;
@@ -1531,24 +1697,32 @@
           ctx.fillStyle = cols[i];
           ctx.fillRect(sx - halfPt, sy - halfPt, ptSize, ptSize);
         }
+        ctx.restore();
       }
 
-      // 5. Labeled Semantic Object Bounding Boxes
+      // 5. Labeled Semantic Object Bounding Boxes + Stylized Top-Down Architectural Furniture
+      const showFurniture2D = mode2D !== 'points';
       for (let i = 0; i < this._objects2D.length; i++) {
         const obj = this._objects2D[i];
         const isHighlighted = Boolean(this._highlightedId && obj.idLower === this._highlightedId);
         const center = this._worldToScreen2D(obj.cx, obj.cz);
         const bw = Math.max(14, obj.w * v.zoom);
         const bh = Math.max(14, obj.d * v.zoom);
+        const x0 = center.x - bw * 0.5;
+        const y0 = center.y - bh * 0.5;
         const strokeHex = isHighlighted ? 0xffb020 : obj.colorHex;
 
         ctx.save();
-        ctx.fillStyle = hexToRgba(strokeHex, isHighlighted ? 0.24 : 0.11);
-        ctx.strokeStyle = hexToRgba(strokeHex, isHighlighted ? 1.0 : 0.78);
-        ctx.lineWidth = isHighlighted ? 2.6 : 1.5;
-        drawRoundedRect(ctx, center.x - bw * 0.5, center.y - bh * 0.5, bw, bh, 4);
-        ctx.fill();
-        ctx.stroke();
+        if (showFurniture2D && !obj.isLaptop) {
+          this._drawFurniture2D(ctx, obj, x0, y0, bw, bh, center, strokeHex, isHighlighted);
+        } else {
+          ctx.fillStyle = hexToRgba(strokeHex, isHighlighted ? 0.24 : 0.09);
+          ctx.strokeStyle = hexToRgba(strokeHex, isHighlighted ? 1.0 : 0.78);
+          ctx.lineWidth = isHighlighted ? 2.6 : 1.5;
+          drawRoundedRect(ctx, x0, y0, bw, bh, 4);
+          ctx.fill();
+          ctx.stroke();
+        }
 
         // Pulsing highlight ring on selected object
         if (isHighlighted) {
@@ -1568,7 +1742,7 @@
         const pillH = 18;
         const px = center.x - pillW * 0.5;
         const py = center.y - bh * 0.5 - pillH - 4;
-        ctx.fillStyle = 'rgba(5, 12, 26, 0.86)';
+        ctx.fillStyle = 'rgba(5, 12, 26, 0.88)';
         ctx.strokeStyle = hexToRgba(strokeHex, 0.85);
         ctx.lineWidth = 1;
         drawRoundedRect(ctx, px, py, pillW, pillH, 6);
@@ -1816,6 +1990,31 @@
         ctx.arc(noseX, noseY, 3, 0, Math.PI * 2);
         ctx.fill();
 
+        // Persona Nameplate Pill above avatar in 2D Tactical Map
+        const personaName = String(this.personaLabel || 'ROOMTWIN SWARM').toUpperCase().slice(0, 22);
+        ctx.font = '700 10px "Segoe UI", system-ui, sans-serif';
+        const ptw = ctx.measureText(personaName).width;
+        const ppW = ptw + 20;
+        const ppH = 18;
+        const ppx = ap.x - ppW * 0.5;
+        const ppy = ap.y - avatarR - ppH - 9;
+        drawRoundedRect(ctx, ppx, ppy, ppW, ppH, 9);
+        ctx.fillStyle = 'rgba(5, 13, 30, 0.90)';
+        ctx.fill();
+        ctx.strokeStyle = hexToCss(personaHex);
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        ctx.fillStyle = hexToCss(personaHex);
+        ctx.beginPath();
+        ctx.arc(ppx + 8, ppy + ppH * 0.5, 3, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#f0faff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(personaName, ap.x + 4, ppy + ppH * 0.5);
+
         ctx.restore();
       }
 
@@ -1856,8 +2055,119 @@
       ctx.font = '600 10px monospace';
       ctx.fillStyle = 'rgba(146, 171, 200, 0.85)';
       ctx.textAlign = 'left';
-      ctx.fillText(scaleMeters.toFixed(scaleMeters === 1 ? 0 : 1) + 'm  •  2D TACTICAL MAP', sx, sy - 9);
+      const modeTag = (this.renderMode || 'architectural').toUpperCase();
+      ctx.fillText(scaleMeters.toFixed(scaleMeters === 1 ? 0 : 1) + 'm  •  2D ' + modeTag, sx, sy - 9);
       ctx.restore();
+    }
+
+    _drawFurniture2D(ctx, obj, x0, y0, bw, bh, center, strokeHex, isHighlighted) {
+      const cat = obj.category || 'room_object';
+      const bodyFill = isHighlighted ? 'rgba(255, 176, 32, 0.28)' : 'rgba(22, 38, 66, 0.88)';
+      const edgeStroke = hexToRgba(strokeHex, isHighlighted ? 1.0 : 0.88);
+      ctx.lineWidth = isHighlighted ? 2.4 : 1.6;
+
+      if (cat === 'plant') {
+        const rad = Math.max(8, Math.min(bw, bh) * 0.46);
+        ctx.fillStyle = isHighlighted ? 'rgba(255, 176, 32, 0.28)' : 'rgba(16, 128, 86, 0.72)';
+        ctx.strokeStyle = isHighlighted ? '#ffb020' : '#34d399';
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, rad, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(52, 211, 153, 0.55)';
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, rad * 0.48, 0, Math.PI * 2);
+        ctx.fill();
+        return;
+      }
+
+      if (cat === 'lamp') {
+        const rad = Math.max(7, Math.min(bw, bh) * 0.42);
+        const halo = ctx.createRadialGradient(center.x, center.y, 1, center.x, center.y, rad * 2.1);
+        halo.addColorStop(0, 'rgba(255, 196, 80, 0.55)');
+        halo.addColorStop(1, 'rgba(255, 196, 80, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, rad * 2.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fbbf24';
+        ctx.strokeStyle = edgeStroke;
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, rad * 0.65, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        return;
+      }
+
+      if (cat === 'chair') {
+        const rad = Math.max(8, Math.min(bw, bh) * 0.44);
+        ctx.fillStyle = bodyFill;
+        ctx.strokeStyle = edgeStroke;
+        drawRoundedRect(ctx, center.x - rad, center.y - rad, rad * 2, rad * 2, rad * 0.45);
+        ctx.fill();
+        ctx.stroke();
+        ctx.strokeStyle = hexToRgba(strokeHex, 0.55);
+        ctx.beginPath();
+        ctx.arc(center.x, center.y, rad * 0.55, 0, Math.PI * 2);
+        ctx.stroke();
+        return;
+      }
+
+      // Solid architectural footprint for desk, couch, bed, tv, shelf, room_object
+      ctx.fillStyle = bodyFill;
+      ctx.strokeStyle = edgeStroke;
+      drawRoundedRect(ctx, x0, y0, bw, bh, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      if (cat === 'couch') {
+        const div = bw >= bh ? 3 : 2;
+        ctx.strokeStyle = hexToRgba(strokeHex, 0.5);
+        ctx.lineWidth = 1;
+        if (bw >= bh) {
+          for (let c = 1; c < div; c++) {
+            const lx = x0 + (bw * c) / div;
+            ctx.beginPath();
+            ctx.moveTo(lx, y0 + 3);
+            ctx.lineTo(lx, y0 + bh - 3);
+            ctx.stroke();
+          }
+        } else {
+          for (let c = 1; c < div; c++) {
+            const ly = y0 + (bh * c) / div;
+            ctx.beginPath();
+            ctx.moveTo(x0 + 3, ly);
+            ctx.lineTo(x0 + bw - 3, ly);
+            ctx.stroke();
+          }
+        }
+      } else if (cat === 'bed') {
+        ctx.fillStyle = 'rgba(148, 197, 255, 0.25)';
+        ctx.strokeStyle = hexToRgba(strokeHex, 0.55);
+        ctx.lineWidth = 1;
+        const pw = bw * 0.36;
+        const ph = Math.max(6, bh * 0.22);
+        ctx.fillRect(x0 + bw * 0.1, y0 + 4, pw, ph);
+        ctx.strokeRect(x0 + bw * 0.1, y0 + 4, pw, ph);
+        ctx.fillRect(x0 + bw * 0.54, y0 + 4, pw, ph);
+        ctx.strokeRect(x0 + bw * 0.54, y0 + 4, pw, ph);
+      } else if (cat === 'tv') {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        if (bw >= bh) {
+          ctx.moveTo(x0 + bw * 0.1, center.y);
+          ctx.lineTo(x0 + bw * 0.9, center.y);
+        } else {
+          ctx.moveTo(center.x, y0 + bh * 0.1);
+          ctx.lineTo(center.x, y0 + bh * 0.9);
+        }
+        ctx.stroke();
+      } else if (cat === 'shelf') {
+        ctx.strokeStyle = hexToRgba(strokeHex, 0.45);
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x0 + 3, y0 + 3, Math.max(2, bw - 6), Math.max(2, bh - 6));
+      }
     }
 
     // ---- Shared Scene Data Parsers ----
@@ -1959,6 +2269,152 @@
       return { count, flatPos, flatCol };
     }
 
+    _resolveFurnitureCategory(obj) {
+      const raw = [
+        obj && obj.furniture_type,
+        obj && obj.label,
+        obj && obj.name,
+        obj && obj.id
+      ]
+        .filter(Boolean)
+        .map((s) => String(s).toLowerCase().replace(/[\s-]+/g, '_'))
+        .join(' ');
+
+      if (/\b(coffee_table|side_table|desk_or_table|desk|table|workstation)\b/.test(raw) || raw.includes('desk') || raw.includes('table')) {
+        return 'desk';
+      }
+      if (/\b(gaming_chair|office_chair|chair|stool|armchair)\b/.test(raw) || raw.includes('chair')) {
+        return 'chair';
+      }
+      if (/\b(couch|sofa|seating|loveseat|sectional)\b/.test(raw) || raw.includes('couch') || raw.includes('sofa') || raw.includes('seating')) {
+        return 'couch';
+      }
+      if (/\b(bed|mattress)\b/.test(raw) || raw.includes('bed')) {
+        return 'bed';
+      }
+      if (/\b(tv_console|television|tv|monitor|screen|display|media_console)\b/.test(raw) || raw.includes('tv_console') || raw.includes('monitor')) {
+        return 'tv';
+      }
+      if (/\b(bookshelf|tall_shelf|shelf|bookcase|cabinet|dresser|wardrobe|storage)\b/.test(raw) || raw.includes('shelf') || raw.includes('cabinet') || raw.includes('dresser')) {
+        return 'shelf';
+      }
+      if (/\b(potted_plant|plant|fern|tree)\b/.test(raw) || raw.includes('plant')) {
+        return 'plant';
+      }
+      if (/\b(floor_lamp|lamp|light_stand)\b/.test(raw) || raw.includes('lamp')) {
+        return 'lamp';
+      }
+      return 'room_object';
+    }
+
+    _applyBoundsFromSceneData(bounds) {
+      if (!bounds || typeof bounds !== 'object') return false;
+      let minX, maxX, minZ, maxZ, maxY;
+      if (Array.isArray(bounds.min) && bounds.min.length >= 3 && Array.isArray(bounds.max) && bounds.max.length >= 3) {
+        minX = Number(bounds.min[0]);
+        minZ = Number(bounds.min[2]);
+        maxX = Number(bounds.max[0]);
+        maxY = Number(bounds.max[1]);
+        maxZ = Number(bounds.max[2]);
+      } else {
+        minX = Number(bounds.minX !== undefined ? bounds.minX : bounds.min_x);
+        maxX = Number(bounds.maxX !== undefined ? bounds.maxX : bounds.max_x);
+        minZ = Number(bounds.minZ !== undefined ? bounds.minZ : bounds.min_z);
+        maxZ = Number(bounds.maxZ !== undefined ? bounds.maxZ : bounds.max_z);
+        maxY = Number(bounds.maxY !== undefined ? bounds.maxY : (bounds.max_y !== undefined ? bounds.max_y : this.floorY + 2.5));
+      }
+      if (!Number.isFinite(minX) || !Number.isFinite(maxX) || !Number.isFinite(minZ) || !Number.isFinite(maxZ)) {
+        return false;
+      }
+      if (maxX - minX < 1.2) {
+        const cx = (minX + maxX) * 0.5;
+        minX = cx - 1.5;
+        maxX = cx + 1.5;
+      }
+      if (maxZ - minZ < 1.2) {
+        const cz = (minZ + maxZ) * 0.5;
+        minZ = cz - 1.5;
+        maxZ = cz + 1.5;
+      }
+      this._roomBounds = {
+        minX,
+        maxX,
+        minZ,
+        maxZ,
+        maxY: Number.isFinite(maxY) ? maxY : (this.floorY + 2.5),
+        centerX: (minX + maxX) * 0.5,
+        centerZ: (minZ + maxZ) * 0.5
+      };
+      return true;
+    }
+
+    _parseWalls(sceneData) {
+      const rawWalls =
+        (Array.isArray(sceneData && sceneData.walls) && sceneData.walls) ||
+        (sceneData && sceneData.scene && Array.isArray(sceneData.scene.walls) && sceneData.scene.walls) ||
+        (sceneData && sceneData.objects && Array.isArray(sceneData.objects.walls) && sceneData.objects.walls) ||
+        [];
+
+      const defaultH = clamp((this._roomBounds.maxY - this.floorY) || 2.45, 2.2, 3.0);
+      const parsed = [];
+
+      for (let i = 0; i < rawWalls.length; i++) {
+        const w = rawWalls[i];
+        if (!w || !Array.isArray(w.start) || !Array.isArray(w.end)) continue;
+        if (w.start.length < 2 || w.end.length < 2) continue;
+        const x1 = Number(w.start[0]);
+        const z1 = Number(w.start[w.start.length === 3 ? 2 : 1]);
+        const x2 = Number(w.end[0]);
+        const z2 = Number(w.end[w.end.length === 3 ? 2 : 1]);
+        if (!Number.isFinite(x1) || !Number.isFinite(z1) || !Number.isFinite(x2) || !Number.isFinite(z2)) continue;
+        if (Math.hypot(x2 - x1, z2 - z1) < 0.15) continue;
+        const h = Number.isFinite(Number(w.height)) ? clamp(Number(w.height), 1.2, 4.2) : defaultH;
+        parsed.push({
+          id: String(w.id || ('wall_' + i)),
+          x1,
+          z1,
+          x2,
+          z2,
+          height: h
+        });
+      }
+
+      if (parsed.length > 0) {
+        if (!sceneData || !sceneData.bounds) {
+          let wMinX = Infinity, wMaxX = -Infinity, wMinZ = Infinity, wMaxZ = -Infinity, wMaxH = 2.45;
+          for (let i = 0; i < parsed.length; i++) {
+            const p = parsed[i];
+            wMinX = Math.min(wMinX, p.x1, p.x2);
+            wMaxX = Math.max(wMaxX, p.x1, p.x2);
+            wMinZ = Math.min(wMinZ, p.z1, p.z2);
+            wMaxZ = Math.max(wMaxZ, p.z1, p.z2);
+            wMaxH = Math.max(wMaxH, p.height);
+          }
+          if (Number.isFinite(wMinX) && (wMaxX - wMinX) >= 1.0 && (wMaxZ - wMinZ) >= 1.0) {
+            this._roomBounds = {
+              minX: wMinX,
+              maxX: wMaxX,
+              minZ: wMinZ,
+              maxZ: wMaxZ,
+              maxY: this.floorY + wMaxH,
+              centerX: (wMinX + wMaxX) * 0.5,
+              centerZ: (wMinZ + wMaxZ) * 0.5
+            };
+          }
+        }
+        return parsed;
+      }
+
+      // Infer clean subtle 4-wall perimeter from room bounds
+      const b = this._roomBounds;
+      return [
+        { id: 'wall_north', x1: b.minX, z1: b.minZ, x2: b.maxX, z2: b.minZ, height: defaultH },
+        { id: 'wall_east', x1: b.maxX, z1: b.minZ, x2: b.maxX, z2: b.maxZ, height: defaultH },
+        { id: 'wall_south', x1: b.maxX, z1: b.maxZ, x2: b.minX, z2: b.maxZ, height: defaultH },
+        { id: 'wall_west', x1: b.minX, z1: b.maxZ, x2: b.minX, z2: b.minZ, height: defaultH }
+      ];
+    }
+
     _parseObjectDescriptor(obj, idx) {
       const palette = [0x00f0ff, 0x8b5cf6, 0x38bdf8, 0x10b981, 0x60a5fa];
       const name = obj.name || obj.label || obj.id || ('object_' + idx);
@@ -1993,22 +2449,41 @@
         cz = (obj.bbox_min[2] + obj.bbox_max[2]) * 0.5;
       }
 
-      const isLaptop = String(obj.label || name).toLowerCase().includes('laptop');
-      const defaultColor = isLaptop ? 0x8b5cf6 : palette[idx % palette.length];
+      const baseY = (Array.isArray(obj.bbox_min) && obj.bbox_min.length >= 2 && Number.isFinite(Number(obj.bbox_min[1])))
+        ? Number(obj.bbox_min[1])
+        : (cy - h * 0.5);
+
+      const idLow = id.toLowerCase();
+      const nameLow = String(name).toLowerCase();
+      const labelLow = String(obj.label || name).toLowerCase();
+      const isLaptop =
+        idLow === 'obj_virtual_laptop' ||
+        idLow === 'obj_laptop' ||
+        nameLow.includes('laptop') ||
+        labelLow.includes('laptop');
+
+      const category = isLaptop ? 'laptop' : this._resolveFurnitureCategory(obj);
+      const fallbackColor = palette[idx % palette.length];
+      const defaultColor = isLaptop
+        ? 0x8b5cf6
+        : parseColorHex(obj.color, fallbackColor);
 
       return {
         id,
-        idLower: id.toLowerCase(),
+        idLower: idLow,
         name: String(name),
-        nameLower: String(name).toLowerCase(),
-        labelLower: String(obj.label || name).toLowerCase(),
+        nameLower: nameLow,
+        labelLower: labelLow,
+        furnitureType: String(obj.furniture_type || obj.label || name).toLowerCase(),
+        category,
         w,
         h,
         d,
         cx,
         cy,
         cz,
-        topY: cy + h * 0.5,
+        baseY,
+        topY: Math.max(cy + h * 0.5, baseY + h),
         isLaptop,
         colorHex: defaultColor,
         raw: obj
@@ -2123,6 +2598,97 @@
       return STATE_COLORS[norm] !== undefined ? STATE_COLORS[norm] : this._personaColorHex;
     }
 
+    setRenderMode(mode) {
+      const norm = String(mode || '').toLowerCase().trim();
+      const valid = ['architectural', 'hybrid', 'points'];
+      if (valid.indexOf(norm) === -1) return this.renderMode;
+      this.renderMode = norm;
+      this._applyRenderMode();
+      return this.renderMode;
+    }
+
+    _applyRenderMode() {
+      if (!this.webglAvailable) return;
+      const mode = this.renderMode || 'architectural';
+
+      // 1. Point cloud density & visibility
+      if (this._pointCloudMat) {
+        if (mode === 'architectural') {
+          this._pointCloudMat.opacity = 0.16;
+          this._pointCloudMat.size = 0.022;
+          this._pointCloudMat.depthWrite = false;
+        } else if (mode === 'hybrid') {
+          this._pointCloudMat.opacity = 0.55;
+          this._pointCloudMat.size = 0.032;
+          this._pointCloudMat.depthWrite = true;
+        } else {
+          this._pointCloudMat.opacity = 0.95;
+          this._pointCloudMat.size = 0.042;
+          this._pointCloudMat.depthWrite = true;
+        }
+        this._pointCloudMat.needsUpdate = true;
+      }
+
+      // 2. Architectural room shell visibility
+      if (this.roomShellGroup) {
+        this.roomShellGroup.visible = true;
+      }
+      if (this._roomFloorSlab) {
+        this._roomFloorSlab.visible = mode !== 'points';
+      }
+      if (this._roomFloorGrid) {
+        this._roomFloorGrid.visible = mode !== 'points';
+      }
+      if (this._refGrid) {
+        this._refGrid.visible = mode === 'points';
+      }
+      for (let i = 0; i < this._roomWallMats.length; i++) {
+        const wm = this._roomWallMats[i];
+        if (!wm) continue;
+        wm.opacity = mode === 'architectural' ? 0.20 : (mode === 'hybrid' ? 0.18 : 0.04);
+        wm.needsUpdate = true;
+      }
+      for (let i = 0; i < this._roomTrimMats.length; i++) {
+        const tm = this._roomTrimMats[i];
+        if (!tm) continue;
+        tm.opacity = mode === 'points' ? 0.28 : (tm.userData && tm.userData.baseOpacity ? tm.userData.baseOpacity : 0.85);
+        tm.needsUpdate = true;
+      }
+
+      // 3. Furniture meshes & wireframe bounding boxes
+      const showFurniture = mode !== 'points';
+      this._objectEntries.forEach((entry) => {
+        const isHighlighted = Boolean(this._highlightedId && entry.idLower === this._highlightedId);
+        if (entry.furnitureGroup) {
+          entry.furnitureGroup.visible = showFurniture;
+        }
+        if (entry.lineMat) {
+          if (isHighlighted) {
+            entry.lineMat.color.setHex(0xffb020);
+            entry.lineMat.opacity = 1.0;
+          } else {
+            entry.lineMat.color.setHex(entry.defaultColor);
+            if (showFurniture && entry.furnitureGroup) {
+              entry.lineMat.opacity = mode === 'architectural' ? 0.14 : 0.24;
+            } else {
+              entry.lineMat.opacity = entry.isLaptop ? 0.45 : 0.72;
+            }
+          }
+        }
+        if (entry.fillMat) {
+          entry.fillMat.opacity = isHighlighted ? 0.16 : (showFurniture && entry.furnitureGroup ? 0.0 : 0.05);
+        }
+      });
+    }
+
+    setPersonaLabel(label) {
+      const clean = String(label || 'ROOMTWIN SWARM').trim();
+      this.personaLabel = (clean || 'ROOMTWIN SWARM').toUpperCase();
+      if (this.webglAvailable) {
+        this._redrawAvatarNameplate();
+      }
+    }
+
     setPersonaColor(hexStr) {
       const parsed = parseColorHex(hexStr, 0x00f0ff);
       this._personaColorHex = parsed;
@@ -2134,6 +2700,7 @@
         if (this._avatarColorTarget) {
           this._avatarColorTarget.setHex(this._resolveAvatarColorHex(this.agentState));
         }
+        this._redrawAvatarNameplate();
       }
     }
 
@@ -2376,10 +2943,20 @@
         return;
       }
 
+      const showFurniture = (this.renderMode || 'architectural') !== 'points';
       this._objectEntries.forEach((entry) => {
         entry.lineMat.color.setHex(entry.defaultColor);
-        entry.lineMat.opacity = 0.72;
-        entry.fillMat.opacity = 0.05;
+        entry.lineMat.opacity = (showFurniture && entry.furnitureGroup)
+          ? (this.renderMode === 'architectural' ? 0.14 : 0.24)
+          : (entry.isLaptop ? 0.45 : 0.72);
+        entry.fillMat.opacity = (showFurniture && entry.furnitureGroup) ? 0.0 : 0.05;
+        if (Array.isArray(entry.furnitureEdgeMats)) {
+          entry.furnitureEdgeMats.forEach((m) => {
+            if (m && m.color) {
+              m.color.setHex(m.userData && m.userData.defaultHex !== undefined ? m.userData.defaultHex : entry.defaultColor);
+            }
+          });
+        }
       });
 
       let matched = null;
@@ -2399,6 +2976,11 @@
         matched.lineMat.color.setHex(0xffb020);
         matched.lineMat.opacity = 1.0;
         matched.fillMat.opacity = 0.16;
+        if (Array.isArray(matched.furnitureEdgeMats)) {
+          matched.furnitureEdgeMats.forEach((m) => {
+            if (m && m.color) m.color.setHex(0xffb020);
+          });
+        }
 
         this._highlightRing.visible = true;
         this._highlightRing.position.set(matched.center.x, this.floorY + 0.025, matched.center.z);
@@ -2434,6 +3016,7 @@
         null;
 
       const initPose = sceneData.avatar_pose || sceneData.agent_pose || sceneData.default_avatar_pose || null;
+      const explicitBounds = sceneData.bounds || (sceneData.scene && sceneData.scene.bounds) || null;
 
       if (!this.webglAvailable) {
         this.setPlannedPath([]);
@@ -2443,6 +3026,7 @@
         this._points2D = null;
         this._objects2D = [];
         this._occ2D = null;
+        this._walls2D = [];
 
         // 1. Parse point cloud into fast 2D projection buffers
         const parsedCloud = this._parsePointCloudPayload(pointsPayload);
@@ -2466,7 +3050,11 @@
           this._points2D = { count: k, x: xs, z: zs, colors };
         }
 
-        // 2. Parse objects for 2D bounding boxes
+        // Apply explicit bounds if provided and extract walls
+        this._applyBoundsFromSceneData(explicitBounds);
+        this._walls2D = this._parseWalls(sceneData);
+
+        // 2. Parse objects for 2D bounding boxes & furniture silhouettes
         if (Array.isArray(objectsList)) {
           this._objects2D = objectsList
             .filter(Boolean)
@@ -2493,7 +3081,8 @@
       }
 
       // ---- 3D WebGL Scene Load ----
-      [this.pointCloudGroup, this.objectsGroup, this.gridOverlayGroup].forEach((grp) => {
+      [this.roomShellGroup, this.pointCloudGroup, this.objectsGroup, this.gridOverlayGroup].forEach((grp) => {
+        if (!grp) return;
         while (grp.children.length > 0) {
           const child = grp.children[0];
           grp.remove(child);
@@ -2503,15 +3092,23 @@
       this.setPlannedPath([]);
       this._objectEntries.clear();
       this._objectHitMeshes = [];
+      this._roomWallMats = [];
+      this._roomTrimMats = [];
+      this._roomFloorSlab = null;
+      this._roomFloorGrid = null;
+      this._pointCloudMat = null;
+      this._walls2D = [];
       this._highlightedId = null;
       this._inspectTargetPos = null;
       this._highlightRing.visible = false;
 
       this._floorPlane.constant = -this.floorY;
-      this._baseFloorMesh.position.y = this.floorY - 0.008;
+      this._baseFloorMesh.position.y = this.floorY - 0.036;
       this._refGrid.position.y = this.floorY - 0.002;
 
       this._buildPointCloud(pointsPayload);
+      this._applyBoundsFromSceneData(explicitBounds);
+      this._buildRoomShell(sceneData);
       this._buildObjectBoxes(objectsList);
 
       if (occ) {
@@ -2529,9 +3126,614 @@
         this.avatarGroup.position.y = this.floorY;
       }
 
+      // Apply current render mode (defaults to 'architectural')
+      this._applyRenderMode();
+
+      // Smart initial camera framing: flattering 3/4 view looking directly at midpoint between avatar & room center
       if (this.cameraMode === 'overview') {
         this.setCameraMode('overview');
+      } else if (this.cameraMode !== 'laptop') {
+        this._frameInitialCamera();
       }
+    }
+
+    _frameInitialCamera() {
+      if (!this.webglAvailable) return;
+      const b = this._roomBounds;
+      const midX = (this._avatarPos.x + b.centerX) * 0.5;
+      const midZ = (this._avatarPos.z + b.centerZ) * 0.5;
+      const midY = this.floorY + 0.94;
+      const span = Math.max(b.maxX - b.minX, b.maxZ - b.minZ, 3.2);
+      const radius = clamp(span * 0.88, 3.2, 7.5);
+      const theta = 0.62;
+      const phi = 1.06;
+
+      this._orbit.desiredTarget.set(midX, midY, midZ);
+      this._orbit.target.set(midX, midY, midZ);
+      this._orbit.desiredTheta = theta;
+      this._orbit.theta = theta;
+      this._orbit.desiredPhi = phi;
+      this._orbit.phi = phi;
+      this._orbit.desiredRadius = radius;
+      this._orbit.radius = radius;
+    }
+
+    _buildRoomShell(sceneData) {
+      if (!this.roomShellGroup) return;
+      const walls = this._parseWalls(sceneData);
+      this._walls2D = walls;
+
+      const b = this._roomBounds;
+      const spanX = Math.max(1.6, b.maxX - b.minX);
+      const spanZ = Math.max(1.6, b.maxZ - b.minZ);
+
+      // 1. Sleek dark architectural floor slab matching room footprint
+      const slabGeo = new THREE.BoxGeometry(spanX, 0.04, spanZ);
+      const slabMat = new THREE.MeshStandardMaterial({
+        color: 0x0b1529,
+        roughness: 0.72,
+        metalness: 0.28
+      });
+      const floorSlab = new THREE.Mesh(slabGeo, slabMat);
+      floorSlab.position.set(b.centerX, this.floorY - 0.02, b.centerZ);
+      this.roomShellGroup.add(floorSlab);
+      this._roomFloorSlab = floorSlab;
+
+      // Subtle architectural floor grid strictly inside room bounds (0.5m spacing)
+      const gridVerts = [];
+      const yGrid = this.floorY + 0.003;
+      const step = 0.5;
+      const startX = Math.ceil(b.minX / step) * step;
+      for (let gx = startX; gx <= b.maxX + 1e-4; gx += step) {
+        gridVerts.push(gx, yGrid, b.minZ, gx, yGrid, b.maxZ);
+      }
+      const startZ = Math.ceil(b.minZ / step) * step;
+      for (let gz = startZ; gz <= b.maxZ + 1e-4; gz += step) {
+        gridVerts.push(b.minX, yGrid, gz, b.maxX, yGrid, gz);
+      }
+      if (gridVerts.length >= 6) {
+        const gridGeo = new THREE.BufferGeometry();
+        gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(gridVerts, 3));
+        const gridMat = new THREE.LineBasicMaterial({
+          color: 0x183c66,
+          transparent: true,
+          opacity: 0.52
+        });
+        const gridLines = new THREE.LineSegments(gridGeo, gridMat);
+        this.roomShellGroup.add(gridLines);
+        this._roomFloorGrid = gridLines;
+      }
+
+      // 2. Semi-transparent glass architectural walls + glowing cyan baseboard & top-edge neon trim
+      const wallGlassMat = new THREE.MeshStandardMaterial({
+        color: 0x102a4e,
+        emissive: 0x061a36,
+        emissiveIntensity: 0.45,
+        roughness: 0.24,
+        metalness: 0.35,
+        opacity: 0.20,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      this._roomWallMats.push(wallGlassMat);
+
+      const baseTrimMat = new THREE.LineBasicMaterial({
+        color: 0x00f0ff,
+        transparent: true,
+        opacity: 0.92
+      });
+      baseTrimMat.userData = { baseOpacity: 0.92 };
+      const topTrimMat = new THREE.LineBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.78
+      });
+      topTrimMat.userData = { baseOpacity: 0.78 };
+      const cornerMat = new THREE.LineBasicMaterial({
+        color: 0x00d8ff,
+        transparent: true,
+        opacity: 0.44
+      });
+      cornerMat.userData = { baseOpacity: 0.44 };
+      this._roomTrimMats.push(baseTrimMat, topTrimMat, cornerMat);
+
+      const kickMat = new THREE.MeshStandardMaterial({
+        color: 0x0e2240,
+        emissive: 0x03223a,
+        emissiveIntensity: 0.35,
+        roughness: 0.4,
+        metalness: 0.5,
+        transparent: true,
+        opacity: 0.65
+      });
+
+      const baseLinePts = [];
+      const topLinePts = [];
+      const cornerLinePts = [];
+
+      for (let i = 0; i < walls.length; i++) {
+        const wl = walls[i];
+        const dx = wl.x2 - wl.x1;
+        const dz = wl.z2 - wl.z1;
+        const len = Math.hypot(dx, dz);
+        if (len < 0.15) continue;
+        const midX = (wl.x1 + wl.x2) * 0.5;
+        const midZ = (wl.z1 + wl.z2) * 0.5;
+        const angle = Math.atan2(dz, dx);
+        const h = wl.height;
+
+        // Semi-transparent glass panel
+        const panel = new THREE.Mesh(new THREE.PlaneGeometry(len, h), wallGlassMat);
+        panel.position.set(midX, this.floorY + h * 0.5, midZ);
+        panel.rotation.y = -angle;
+        this.roomShellGroup.add(panel);
+
+        // Sleek architectural baseboard strip
+        const kick = new THREE.Mesh(new THREE.BoxGeometry(len, 0.05, 0.026), kickMat);
+        kick.position.set(midX, this.floorY + 0.025, midZ);
+        kick.rotation.y = -angle;
+        this.roomShellGroup.add(kick);
+
+        // Glowing neon baseboard + top trim + vertical corner edge lines
+        baseLinePts.push(wl.x1, this.floorY + 0.015, wl.z1, wl.x2, this.floorY + 0.015, wl.z2);
+        topLinePts.push(wl.x1, this.floorY + h, wl.z1, wl.x2, this.floorY + h, wl.z2);
+        cornerLinePts.push(
+          wl.x1, this.floorY, wl.z1, wl.x1, this.floorY + h, wl.z1,
+          wl.x2, this.floorY, wl.z2, wl.x2, this.floorY + h, wl.z2
+        );
+      }
+
+      if (baseLinePts.length >= 6) {
+        const gBase = new THREE.BufferGeometry();
+        gBase.setAttribute('position', new THREE.Float32BufferAttribute(baseLinePts, 3));
+        this.roomShellGroup.add(new THREE.LineSegments(gBase, baseTrimMat));
+      }
+      if (topLinePts.length >= 6) {
+        const gTop = new THREE.BufferGeometry();
+        gTop.setAttribute('position', new THREE.Float32BufferAttribute(topLinePts, 3));
+        this.roomShellGroup.add(new THREE.LineSegments(gTop, topTrimMat));
+      }
+      if (cornerLinePts.length >= 6) {
+        const gCorner = new THREE.BufferGeometry();
+        gCorner.setAttribute('position', new THREE.Float32BufferAttribute(cornerLinePts, 3));
+        this.roomShellGroup.add(new THREE.LineSegments(gCorner, cornerMat));
+      }
+    }
+
+    _buildFurnitureMesh(obj) {
+      // Accept either a raw object descriptor or an already-parsed descriptor
+      const d = (obj && typeof obj.category === 'string' && typeof obj.w === 'number')
+        ? obj
+        : this._parseObjectDescriptor(obj || {}, 0);
+
+      if (d.isLaptop) return null;
+
+      const group = new THREE.Group();
+      const baseY = Number.isFinite(d.baseY) ? d.baseY : this.floorY;
+      group.position.set(d.cx, baseY, d.cz);
+
+      const edgeMats = [];
+      const makeEdgeMat = (hex, opacity) => {
+        const m = new THREE.LineBasicMaterial({
+          color: hex,
+          transparent: true,
+          opacity: opacity !== undefined ? opacity : 0.78
+        });
+        m.userData = { defaultHex: hex };
+        edgeMats.push(m);
+        return m;
+      };
+
+      const accentHex = d.colorHex || 0x00f0ff;
+      const edgeMat = makeEdgeMat(accentHex, 0.78);
+      const subtleEdgeMat = makeEdgeMat(accentHex, 0.48);
+
+      const bodyMat = new THREE.MeshStandardMaterial({
+        color: 0x15243d,
+        emissive: 0x061224,
+        emissiveIntensity: 0.3,
+        metalness: 0.45,
+        roughness: 0.42
+      });
+      const cushionMat = new THREE.MeshStandardMaterial({
+        color: 0x1e3152,
+        emissive: 0x08162c,
+        emissiveIntensity: 0.25,
+        metalness: 0.22,
+        roughness: 0.68
+      });
+      const topSurfaceMat = new THREE.MeshStandardMaterial({
+        color: 0x0d1a30,
+        emissive: 0x05152a,
+        emissiveIntensity: 0.35,
+        metalness: 0.65,
+        roughness: 0.24
+      });
+      const metalMat = new THREE.MeshStandardMaterial({
+        color: 0x263954,
+        metalness: 0.78,
+        roughness: 0.28
+      });
+
+      const addBox = (parent, bw, bh, bd, px, py, pz, mat, eMat) => {
+        const geo = new THREE.BoxGeometry(Math.max(0.015, bw), Math.max(0.015, bh), Math.max(0.015, bd));
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(px, py, pz);
+        parent.add(mesh);
+        if (eMat) {
+          const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo), eMat);
+          edges.position.set(px, py, pz);
+          parent.add(edges);
+        }
+        return mesh;
+      };
+
+      // Orientation helper: align asymmetric furniture's long axis along local X and face inward toward room center
+      const orientInward = () => {
+        const sub = new THREE.Group();
+        group.add(sub);
+        const b = this._roomBounds;
+        let span = d.w;
+        let depth = d.d;
+        if (d.d > d.w * 1.12) {
+          span = d.d;
+          depth = d.w;
+          sub.rotation.y = (d.cx <= b.centerX) ? (Math.PI * 0.5) : (-Math.PI * 0.5);
+        } else {
+          sub.rotation.y = (d.cz <= b.centerZ) ? 0 : Math.PI;
+        }
+        return { sub, span, depth };
+      };
+
+      const w = d.w;
+      const h = d.h;
+      const depth = d.d;
+      const cat = d.category;
+
+      if (cat === 'desk') {
+        const topT = clamp(h * 0.085, 0.036, 0.068);
+        const legS = clamp(Math.min(w, depth) * 0.065, 0.032, 0.065);
+        const legH = Math.max(0.06, h - topT);
+        // Tabletop slab
+        addBox(group, w, topT, depth, 0, h - topT * 0.5, 0, topSurfaceMat, edgeMat);
+        // Subtle under-apron frame
+        if (h > 0.35) {
+          addBox(group, w * 0.9, topT * 0.75, depth * 0.86, 0, h - topT * 1.35, 0, bodyMat, subtleEdgeMat);
+        }
+        // 4 corner legs
+        const lx = Math.max(0.04, w * 0.5 - legS * 1.1);
+        const lz = Math.max(0.04, depth * 0.5 - legS * 1.1);
+        const corners = [[-lx, -lz], [lx, -lz], [-lx, lz], [lx, lz]];
+        for (let i = 0; i < corners.length; i++) {
+          addBox(group, legS, legH, legS, corners[i][0], legH * 0.5, corners[i][1], metalMat, subtleEdgeMat);
+        }
+      } else if (cat === 'chair') {
+        const oriented = orientInward();
+        const sub = oriented.sub;
+        const sw = oriented.span;
+        const sd = oriented.depth;
+        const seatY = h * 0.46;
+        const seatT = clamp(h * 0.085, 0.05, 0.09);
+        const isGaming = d.furnitureType.includes('gaming');
+
+        // 5-spoke base star on floor
+        const spokeR = Math.min(sw, sd) * 0.44;
+        for (let s = 0; s < 5; s++) {
+          const ang = (s * Math.PI * 2) / 5;
+          const spoke = new THREE.Mesh(new THREE.BoxGeometry(spokeR, 0.03, 0.038), metalMat);
+          spoke.position.set(Math.cos(ang) * spokeR * 0.48, 0.035, Math.sin(ang) * spokeR * 0.48);
+          spoke.rotation.y = -ang;
+          sub.add(spoke);
+        }
+        const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.05, 12), metalMat);
+        hub.position.y = 0.04;
+        sub.add(hub);
+
+        // Central pneumatic pedestal
+        const pedH = Math.max(0.08, seatY - seatT * 0.5 - 0.04);
+        const ped = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.038, pedH, 12), metalMat);
+        ped.position.y = 0.04 + pedH * 0.5;
+        sub.add(ped);
+
+        // Seat cushion
+        addBox(sub, sw * 0.86, seatT, sd * 0.82, 0, seatY, 0.02, cushionMat, edgeMat);
+
+        // Contoured backrest along rear (-Z)
+        const backH = Math.max(0.2, h - seatY);
+        const backT = clamp(sd * 0.14, 0.055, 0.11);
+        const backMesh = addBox(sub, sw * 0.80, backH, backT, 0, seatY + backH * 0.5, -sd * 0.36, cushionMat, edgeMat);
+        backMesh.rotation.x = -0.08;
+
+        // Side bolsters / armrests
+        const armH = seatY + Math.min(0.22, backH * 0.42);
+        addBox(sub, 0.045, 0.035, sd * 0.55, -sw * 0.44, armH, 0.0, metalMat, subtleEdgeMat);
+        addBox(sub, 0.045, 0.035, sd * 0.55, sw * 0.44, armH, 0.0, metalMat, subtleEdgeMat);
+        addBox(sub, 0.032, armH - seatY, 0.035, -sw * 0.44, (armH + seatY) * 0.5, -0.02, metalMat, null);
+        addBox(sub, 0.032, armH - seatY, 0.035, sw * 0.44, (armH + seatY) * 0.5, -0.02, metalMat, null);
+
+        if (isGaming) {
+          addBox(sub, sw * 0.42, 0.08, 0.06, 0, h - 0.1, -sd * 0.33, topSurfaceMat, edgeMat);
+        }
+      } else if (cat === 'couch') {
+        const oriented = orientInward();
+        const sub = oriented.sub;
+        const sw = oriented.span;
+        const sd = oriented.depth;
+
+        const baseH = h * 0.24;
+        const armW = clamp(sw * 0.11, 0.10, 0.22);
+        const armH = h * 0.66;
+        const backD = clamp(sd * 0.24, 0.14, 0.28);
+        const innerW = Math.max(0.3, sw - armW * 2);
+
+        // Base plinth
+        addBox(sub, sw, baseH, sd, 0, baseH * 0.5, 0, bodyMat, subtleEdgeMat);
+        // Left & right armrests
+        addBox(sub, armW, armH, sd * 0.96, -(sw * 0.5 - armW * 0.5), armH * 0.5, 0, cushionMat, edgeMat);
+        addBox(sub, armW, armH, sd * 0.96, (sw * 0.5 - armW * 0.5), armH * 0.5, 0, cushionMat, edgeMat);
+        // Backrest frame
+        addBox(sub, innerW, h * 0.95, backD, 0, h * 0.475, -(sd * 0.5 - backD * 0.5), cushionMat, edgeMat);
+
+        // 2-3 seat cushions + back cushions
+        const numCushions = sw >= 1.55 ? 3 : 2;
+        const gap = 0.024;
+        const cw = (innerW - gap * (numCushions + 1)) / numCushions;
+        const seatD = Math.max(0.2, sd - backD - 0.04);
+        const seatH = h * 0.24;
+        const seatZ = backD * 0.5;
+        for (let i = 0; i < numCushions; i++) {
+          const cxLocal = -innerW * 0.5 + gap + cw * 0.5 + i * (cw + gap);
+          addBox(sub, cw, seatH, seatD, cxLocal, baseH + seatH * 0.5, seatZ, cushionMat, edgeMat);
+          addBox(sub, cw * 0.95, h * 0.42, backD * 0.65, cxLocal, baseH + seatH + h * 0.20, -(sd * 0.5 - backD * 1.15), cushionMat, subtleEdgeMat);
+        }
+      } else if (cat === 'bed') {
+        const oriented = orientInward();
+        const sub = oriented.sub;
+        const sw = oriented.span;
+        const sd = oriented.depth;
+
+        const frameH = h * 0.32;
+        const mattH = h * 0.28;
+        const headT = clamp(sd * 0.075, 0.08, 0.14);
+
+        // Bed frame
+        addBox(sub, sw, frameH, sd, 0, frameH * 0.5, 0, bodyMat, edgeMat);
+        // Headboard at rear (-Z)
+        addBox(sub, sw, h, headT, 0, h * 0.5, -(sd * 0.5 - headT * 0.5), topSurfaceMat, edgeMat);
+        // Mattress
+        const mattD = Math.max(0.4, sd - headT - 0.06);
+        addBox(sub, sw * 0.94, mattH, mattD, 0, frameH + mattH * 0.5, headT * 0.5, cushionMat, subtleEdgeMat);
+        // Folded blanket across foot half
+        const blanketMat = new THREE.MeshStandardMaterial({
+          color: 0x163258,
+          emissive: 0x071d3a,
+          emissiveIntensity: 0.35,
+          roughness: 0.7
+        });
+        addBox(sub, sw * 0.96, 0.05, mattD * 0.52, 0, frameH + mattH + 0.025, sd * 0.22, blanketMat, subtleEdgeMat);
+        // Two pillows near headboard
+        const pillowMat = new THREE.MeshStandardMaterial({
+          color: 0x2b4670,
+          emissive: 0x0b2242,
+          emissiveIntensity: 0.35,
+          roughness: 0.65
+        });
+        const pw = sw * 0.38;
+        const pd = clamp(sd * 0.20, 0.22, 0.42);
+        const py = frameH + mattH + 0.06;
+        const pz = -(sd * 0.5 - headT - pd * 0.62);
+        addBox(sub, pw, 0.12, pd, -sw * 0.23, py, pz, pillowMat, edgeMat);
+        addBox(sub, pw, 0.12, pd, sw * 0.23, py, pz, pillowMat, edgeMat);
+      } else if (cat === 'tv') {
+        const oriented = orientInward();
+        const sub = oriented.sub;
+        const sw = oriented.span;
+        const sd = oriented.depth;
+
+        const hasConsole = d.furnitureType.includes('console') || h >= 0.75 || sd >= 0.28;
+        const consoleH = hasConsole ? clamp(h * 0.38, 0.28, 0.52) : 0.04;
+
+        if (hasConsole) {
+          addBox(sub, sw, consoleH, sd, 0, consoleH * 0.5, 0, bodyMat, edgeMat);
+          // Shelf divider accent on front of media console
+          addBox(sub, sw * 0.92, 0.02, 0.02, 0, consoleH * 0.55, sd * 0.5, topSurfaceMat, subtleEdgeMat);
+        } else {
+          addBox(sub, sw * 0.45, consoleH, sd * 0.85, 0, consoleH * 0.5, 0, metalMat, edgeMat);
+        }
+
+        // Display stand neck
+        const neckH = Math.max(0.06, Math.min(0.16, h * 0.12));
+        addBox(sub, clamp(sw * 0.12, 0.06, 0.18), neckH, 0.06, 0, consoleH + neckH * 0.5, -sd * 0.08, metalMat, subtleEdgeMat);
+
+        // Sleek dark display chassis + glowing cyan screen face
+        const screenH = Math.max(0.24, h - consoleH - neckH * 0.6);
+        const screenW = sw * 0.90;
+        const screenY = consoleH + neckH * 0.6 + screenH * 0.5;
+        addBox(sub, screenW, screenH, 0.048, 0, screenY, -sd * 0.08, topSurfaceMat, edgeMat);
+
+        const screenGlowMat = new THREE.MeshBasicMaterial({
+          color: 0x164e63,
+          transparent: true,
+          opacity: 0.92
+        });
+        const screenFace = new THREE.Mesh(
+          new THREE.PlaneGeometry(screenW * 0.93, screenH * 0.88),
+          screenGlowMat
+        );
+        screenFace.position.set(0, screenY, -sd * 0.08 + 0.026);
+        sub.add(screenFace);
+
+        // Subtle cyan UI scanline highlight across screen
+        const scanBar = new THREE.Mesh(
+          new THREE.PlaneGeometry(screenW * 0.86, Math.max(0.014, screenH * 0.04)),
+          new THREE.MeshBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.55 })
+        );
+        scanBar.position.set(0, screenY + screenH * 0.28, -sd * 0.08 + 0.028);
+        sub.add(scanBar);
+      } else if (cat === 'shelf') {
+        const oriented = orientInward();
+        const sub = oriented.sub;
+        const sw = oriented.span;
+        const sd = oriented.depth;
+        const wallT = clamp(Math.min(sw, sd) * 0.07, 0.026, 0.05);
+        const isEnclosed = d.furnitureType.includes('cabinet') || d.furnitureType.includes('dresser');
+
+        if (isEnclosed) {
+          addBox(sub, sw, h, sd, 0, h * 0.5, 0, bodyMat, edgeMat);
+          const drawers = clamp(Math.round(h / 0.28), 2, 5);
+          for (let i = 1; i < drawers; i++) {
+            const dy = (h * i) / drawers;
+            addBox(sub, sw * 0.92, 0.016, 0.018, 0, dy, sd * 0.5 + 0.004, topSurfaceMat, subtleEdgeMat);
+          }
+          for (let i = 0; i < drawers; i++) {
+            const hy = (h * (i + 0.5)) / drawers;
+            addBox(sub, sw * 0.26, 0.022, 0.024, 0, hy, sd * 0.5 + 0.012, metalMat, edgeMat);
+          }
+        } else {
+          // Open vertical bookshelf carcass: left, right, back, top, bottom
+          addBox(sub, wallT, h, sd, -(sw * 0.5 - wallT * 0.5), h * 0.5, 0, bodyMat, edgeMat);
+          addBox(sub, wallT, h, sd, (sw * 0.5 - wallT * 0.5), h * 0.5, 0, bodyMat, edgeMat);
+          addBox(sub, sw, h, wallT, 0, h * 0.5, -(sd * 0.5 - wallT * 0.5), bodyMat, subtleEdgeMat);
+          addBox(sub, sw, wallT, sd, 0, h - wallT * 0.5, 0, topSurfaceMat, edgeMat);
+          addBox(sub, sw, wallT * 1.4, sd, 0, wallT * 0.7, 0, bodyMat, edgeMat);
+
+          // Evenly spaced interior shelves
+          const shelfCount = clamp(Math.round(h / 0.38), 2, 5);
+          const innerW = Math.max(0.15, sw - wallT * 2);
+          for (let s = 1; s < shelfCount; s++) {
+            const sy = (h * s) / shelfCount;
+            addBox(sub, innerW, wallT * 0.85, sd * 0.92, 0, sy, 0.01, topSurfaceMat, subtleEdgeMat);
+            // Stylized book block accent on alternating shelves
+            if (s % 2 === 1 && innerW > 0.28) {
+              const bookH = Math.min(0.24, (h / shelfCount) * 0.62);
+              addBox(sub, innerW * 0.28, bookH, sd * 0.55, -innerW * 0.24, sy + wallT * 0.45 + bookH * 0.5, 0.02, cushionMat, subtleEdgeMat);
+            }
+          }
+        }
+      } else if (cat === 'plant') {
+        const radius = Math.min(w, depth) * 0.46;
+        const potH = clamp(h * 0.34, 0.16, 0.48);
+        const potTopR = Math.max(0.08, radius * 0.74);
+        const potBotR = potTopR * 0.66;
+
+        // Tapered ceramic planter pot
+        const potGeo = new THREE.CylinderGeometry(potTopR, potBotR, potH, 14);
+        const potMat = new THREE.MeshStandardMaterial({
+          color: 0x1b2d48,
+          roughness: 0.48,
+          metalness: 0.25
+        });
+        const pot = new THREE.Mesh(potGeo, potMat);
+        pot.position.y = potH * 0.5;
+        group.add(pot);
+
+        const potRim = new THREE.Mesh(
+          new THREE.TorusGeometry(potTopR, 0.012, 8, 24),
+          new THREE.MeshBasicMaterial({ color: accentHex, transparent: true, opacity: 0.85 })
+        );
+        potRim.rotation.x = Math.PI / 2;
+        potRim.position.y = potH;
+        group.add(potRim);
+
+        // Woody central stem
+        const stemH = Math.max(0.12, h - potH * 0.8);
+        const stem = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.018, 0.028, stemH * 0.75, 8),
+          new THREE.MeshStandardMaterial({ color: 0x2e4038, roughness: 0.85 })
+        );
+        stem.position.y = potH + stemH * 0.32;
+        group.add(stem);
+
+        // Layered emerald geometric foliage clusters
+        const foliageMat = new THREE.MeshStandardMaterial({
+          color: 0x0d7a56,
+          emissive: 0x053a28,
+          emissiveIntensity: 0.55,
+          roughness: 0.55,
+          metalness: 0.15
+        });
+        const foliageEdge = makeEdgeMat(0x34d399, 0.78);
+        const crownR = Math.max(0.10, radius * 0.78);
+        const clusters = [
+          { y: potH + stemH * 0.38, r: crownR * 0.92, x: 0, z: 0 },
+          { y: potH + stemH * 0.64, r: crownR * 0.78, x: crownR * 0.28, z: crownR * 0.18 },
+          { y: potH + stemH * 0.68, r: crownR * 0.72, x: -crownR * 0.26, z: -crownR * 0.16 },
+          { y: h - crownR * 0.55, r: crownR * 0.62, x: 0, z: 0 }
+        ];
+        for (let i = 0; i < clusters.length; i++) {
+          const c = clusters[i];
+          const fGeo = new THREE.IcosahedronGeometry(Math.max(0.06, c.r), 0);
+          const fMesh = new THREE.Mesh(fGeo, foliageMat);
+          fMesh.position.set(c.x, c.y, c.z);
+          fMesh.rotation.y = i * 0.9;
+          group.add(fMesh);
+          const fWire = new THREE.LineSegments(new THREE.EdgesGeometry(fGeo), foliageEdge);
+          fWire.position.set(c.x, c.y, c.z);
+          fWire.rotation.y = i * 0.9;
+          group.add(fWire);
+        }
+      } else if (cat === 'lamp') {
+        const baseR = clamp(Math.min(w, depth) * 0.42, 0.10, 0.24);
+        const shadeH = clamp(h * 0.22, 0.18, 0.40);
+        const shadeBotR = clamp(Math.min(w, depth) * 0.45, 0.12, 0.26);
+        const shadeTopR = shadeBotR * 0.64;
+
+        // Weighted floor base
+        const base = new THREE.Mesh(new THREE.CylinderGeometry(baseR * 0.9, baseR, 0.04, 16), metalMat);
+        base.position.y = 0.02;
+        group.add(base);
+        const baseRing = new THREE.Mesh(
+          new THREE.TorusGeometry(baseR, 0.01, 8, 24),
+          new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.75 })
+        );
+        baseRing.rotation.x = Math.PI / 2;
+        baseRing.position.y = 0.024;
+        group.add(baseRing);
+
+        // Slender vertical stem
+        const stemH = Math.max(0.25, h - shadeH * 0.75 - 0.04);
+        const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.022, stemH, 10), metalMat);
+        stem.position.y = 0.04 + stemH * 0.5;
+        group.add(stem);
+
+        // Warm amber glowing lamp shade
+        const shadeMat = new THREE.MeshStandardMaterial({
+          color: 0xfde68a,
+          emissive: 0xffa020,
+          emissiveIntensity: 0.95,
+          roughness: 0.35,
+          transparent: true,
+          opacity: 0.88,
+          side: THREE.DoubleSide
+        });
+        const shadeGeo = new THREE.CylinderGeometry(shadeTopR, shadeBotR, shadeH, 16, 1, false);
+        const shade = new THREE.Mesh(shadeGeo, shadeMat);
+        shade.position.y = h - shadeH * 0.5;
+        group.add(shade);
+
+        const amberEdge = makeEdgeMat(0xfbbf24, 0.88);
+        const shadeEdges = new THREE.LineSegments(new THREE.EdgesGeometry(shadeGeo), amberEdge);
+        shadeEdges.position.y = h - shadeH * 0.5;
+        group.add(shadeEdges);
+      } else {
+        // Generic fallback (room_object): clean solid translucent architectural CAD volume + glowing wireframe edge trim
+        const volMat = new THREE.MeshStandardMaterial({
+          color: 0x162b4a,
+          emissive: 0x071a34,
+          emissiveIntensity: 0.38,
+          metalness: 0.38,
+          roughness: 0.42,
+          transparent: true,
+          opacity: 0.58
+        });
+        addBox(group, w, h, depth, 0, h * 0.5, 0, volMat, edgeMat);
+        // Subtle glowing base plinth frame
+        addBox(group, w * 1.01, Math.min(0.04, h * 0.15), depth * 1.01, 0, Math.min(0.02, h * 0.075), 0, topSurfaceMat, subtleEdgeMat);
+      }
+
+      group.userData.furnitureEdgeMats = edgeMats;
+      return group;
     }
 
     _buildPointCloud(payload) {
@@ -2543,13 +3745,15 @@
       geo.setAttribute('color', new THREE.Float32BufferAttribute(parsed.flatCol, 3));
 
       const mat = new THREE.PointsMaterial({
-        size: 0.044,
+        size: 0.022,
         vertexColors: true,
         sizeAttenuation: true,
         transparent: true,
-        opacity: 0.94
+        opacity: 0.16,
+        depthWrite: false
       });
 
+      this._pointCloudMat = mat;
       const cloud = new THREE.Points(geo, mat);
       this.pointCloudGroup.add(cloud);
     }
@@ -2561,12 +3765,23 @@
         if (!obj) return;
         const d = this._parseObjectDescriptor(obj, idx);
 
+        // Stylized 3D parametric furniture mesh (skipping virtual laptop which has its own articulated model)
+        let furnitureGroup = null;
+        let furnitureEdgeMats = [];
+        if (!d.isLaptop) {
+          furnitureGroup = this._buildFurnitureMesh(d);
+          if (furnitureGroup) {
+            furnitureEdgeMats = furnitureGroup.userData.furnitureEdgeMats || [];
+            this.objectsGroup.add(furnitureGroup);
+          }
+        }
+
         const boxGeo = new THREE.BoxGeometry(d.w, d.h, d.d);
         const edgesGeo = new THREE.EdgesGeometry(boxGeo);
         const lineMat = new THREE.LineBasicMaterial({
           color: d.colorHex,
           transparent: true,
-          opacity: d.isLaptop ? 0.45 : 0.72
+          opacity: d.isLaptop ? 0.45 : (furnitureGroup ? 0.14 : 0.72)
         });
         const wire = new THREE.LineSegments(edgesGeo, lineMat);
         wire.position.set(d.cx, d.cy, d.cz);
@@ -2575,7 +3790,7 @@
         const fillMat = new THREE.MeshBasicMaterial({
           color: d.colorHex,
           transparent: true,
-          opacity: 0.05,
+          opacity: furnitureGroup ? 0.0 : 0.05,
           depthWrite: false
         });
         const hitMesh = new THREE.Mesh(boxGeo, fillMat);
@@ -2589,7 +3804,7 @@
 
         const dimText = d.w.toFixed(1) + 'x' + d.h.toFixed(1) + 'm';
         const label = this._createLabelSprite(d.name + ' (' + dimText + ')', hexToCss(d.colorHex));
-        label.position.set(d.cx, d.topY + 0.18, d.cz);
+        label.position.set(d.cx, d.topY + 0.22, d.cz);
         label.scale.set(0.86, 0.215, 1);
         this.objectsGroup.add(label);
 
@@ -2597,9 +3812,12 @@
           idLower: d.idLower,
           nameLower: d.nameLower,
           labelLower: d.labelLower,
+          isLaptop: d.isLaptop,
           defaultColor: d.colorHex,
           lineMat,
           fillMat,
+          furnitureGroup,
+          furnitureEdgeMats,
           center: new THREE.Vector3(d.cx, d.cy, d.cz),
           size: new THREE.Vector3(d.w, d.h, d.d)
         });
@@ -2801,7 +4019,7 @@
       this._haloInner.rotation.z -= dt * haloSpeed * 1.4;
       this._haloInner.rotation.y += dt * haloSpeed * 0.6;
 
-      // Smoothly tint avatar hologram accent & persona halo colors
+      // Smoothly tint avatar hologram accent, luminous inner core & persona halo colors
       if (this._avatarColorCurrent && this._avatarColorTarget && this._personaColorCurrent && this._personaColorTarget) {
         this._avatarColorTarget.setHex(this._resolveAvatarColorHex(st));
         const colorStep = Math.min(1, dt * 7.5);
@@ -2809,7 +4027,21 @@
         this._avatarColorCurrent.lerp(this._avatarColorTarget, colorStep);
 
         if (this._avatarAccentMat) this._avatarAccentMat.color.copy(this._avatarColorCurrent);
+        if (this._avatarInnerCoreMat) {
+          this._avatarInnerCoreMat.color.copy(this._avatarColorCurrent);
+          this._avatarInnerCoreMat.opacity = 0.48 + 0.14 * Math.sin(t * 3.2);
+        }
         if (this._avatarGroundRing) this._avatarGroundRing.material.color.copy(this._avatarColorCurrent);
+        if (this._avatarBeaconRing) {
+          this._avatarBeaconRing.material.color.copy(this._personaColorCurrent);
+          const bPhase = (t * 0.85) % 1;
+          this._avatarBeaconRing.scale.setScalar(0.92 + bPhase * 0.58);
+          this._avatarBeaconRing.material.opacity = (1 - bPhase) * 0.68;
+        }
+        if (this._avatarFloorGlow) {
+          this._avatarFloorGlow.material.color.copy(this._personaColorCurrent);
+          this._avatarFloorGlow.material.opacity = 0.14 + 0.06 * Math.sin(t * 2.8);
+        }
         if (this._avatarLight) this._avatarLight.color.copy(this._avatarColorCurrent);
         if (this._avatarWireMat) this._avatarWireMat.color.copy(this._personaColorCurrent);
         if (this._haloOuter && this._haloOuter.material) this._haloOuter.material.color.copy(this._personaColorCurrent);
@@ -2865,11 +4097,11 @@
       const o = this._orbit;
 
       if (this.cameraMode === 'follow') {
-        const backDist = 2.65;
-        const behindTheta = this._avatarYaw + Math.PI + 0.28;
-        o.desiredTarget.set(this._avatarPos.x, this._avatarPos.y + 1.05, this._avatarPos.z);
-        o.desiredTheta = lerpAngle(o.desiredTheta, behindTheta, Math.min(1, dt * 4.5));
-        o.desiredPhi = 1.12;
+        const backDist = 2.85;
+        const behindTheta = this._avatarYaw + Math.PI + 0.36;
+        o.desiredTarget.set(this._avatarPos.x, this._avatarPos.y + 1.12, this._avatarPos.z);
+        o.desiredTheta = lerpAngle(o.desiredTheta, behindTheta, Math.min(1, dt * 4.8));
+        o.desiredPhi = 1.09;
         o.desiredRadius = backDist;
       } else if (this.cameraMode === 'laptop') {
         this._aimCameraAtLaptop();
@@ -2906,4 +4138,4 @@
   }
 
   global.RoomTwinScene = RoomTwinScene;
-})(window);
+})(typeof window !== 'undefined' ? window : globalThis);

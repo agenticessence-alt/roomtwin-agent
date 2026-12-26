@@ -2,24 +2,33 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>RoomTwin Agent — 3D Digital Twin &amp; Embodied AI HUD</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <!-- Full-Screen 3D WebGL Viewport -->
+  <!-- Full-Screen Unobstructed 3D WebGL Viewport -->
   <div id="viewport-container">
     <canvas id="scene-canvas"></canvas>
   </div>
 
-  <!-- Translucent Dark Sci-Fi HUD Shell -->
+  <!-- Floating Exit Clean View Pill (visible ONLY in body.clean-view) -->
+  <button type="button" class="clean-view-exit glass-panel" id="btn-exit-clean-view" title="Restore HUD Controls (Esc)" aria-label="Exit Clean View">
+    <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true">
+      <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+      <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+    </svg>
+    <span>HUD</span>
+  </button>
+
+  <!-- Minimal Translucent Spatial HUD Shell -->
   <div id="hud-root">
-    <!-- Top Control Bar -->
-    <header class="top-bar glass-panel">
+    <!-- Ultra-Slim Single-Row Top Bar (~44px tall, NEVER wraps) -->
+    <header class="top-bar glass-panel" id="top-bar">
       <div class="top-bar-left">
         <div class="brand-badge">
           <span class="brand-dot" id="brand-pulse-dot"></span>
-          <span class="brand-title">RoomTwin <span class="accent-cyan">Agent</span></span>
+          <span class="brand-title">RoomTwin</span>
         </div>
 
         <div class="state-pill state-idle" id="agent-state-pill" title="Live Embodied Agent State">
@@ -27,108 +36,73 @@
           <span id="agent-state-text">IDLE</span>
         </div>
 
-        <div class="status-pills">
-          <button type="button" class="status-pill status-warn" id="d435i-status-pill" title="Intel RealSense D435i Hardware Status (click to refresh)">
+        <span class="demo-badge hidden" id="demo-mode-badge" title="Demo Mode active — running local 3D tools offline">DEMO</span>
+
+        <div class="status-dots" role="group" aria-label="System Status Indicators">
+          <button type="button" class="status-dot-btn status-warn" id="d435i-status-pill" title="D435i Camera: Checking... (tap for Room &amp; Tools)" aria-label="Camera status">
             <span class="pill-indicator"></span>
-            <span class="pill-label">D435i:</span>
-            <span id="d435i-status-text">Checking...</span>
+            <span class="sr-only" id="d435i-status-text">Checking...</span>
           </button>
 
-          <button type="button" class="status-pill status-unknown" id="llm-status-pill" title="LLM Endpoint Status (click to open Settings)">
+          <button type="button" class="status-dot-btn status-unknown" id="llm-status-pill" title="LLM Gateway: Checking... (tap for Settings)" aria-label="LLM status">
             <span class="pill-indicator"></span>
-            <span class="pill-label">LLM:</span>
-            <span id="llm-status-text">Checking...</span>
+            <span class="sr-only" id="llm-status-text">Checking...</span>
           </button>
-
-          <span class="demo-badge hidden" id="demo-mode-badge" title="Demo Mode is enabled — running real local room tools without an LLM">
-            DEMO MODE
-          </span>
-
-          <span class="ws-pill ws-connecting" id="ws-status-pill" title="Realtime Event Stream Status">
-            <span class="pill-indicator"></span>
-            <span id="ws-status-text">SYNC</span>
-          </span>
         </div>
       </div>
 
       <div class="top-bar-actions">
-        <button type="button" class="hud-btn btn-primary" id="btn-scan-room" title="Capture a real 3D room scan with Intel RealSense D435i">
-          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-          <span>Scan Room (D435i)</span>
+        <button type="button" class="top-icon-btn" id="btn-toggle-tools" title="Room, Scans, 3D View &amp; Telemetry" aria-label="Open Room and Tools drawer" aria-expanded="false" aria-controls="tools-drawer">
+          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span class="top-btn-label">Room</span>
         </button>
 
-        <button type="button" class="hud-btn btn-secondary" id="btn-sample-room" title="Generate or load deterministic 3D sample studio room">
-          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M12 3l9 4.5v9L12 21l-9-4.5v-9L12 3zm0 0v18m9-13.5L12 12 3 7.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-          <span>Sample Room</span>
+        <button type="button" class="top-icon-btn" id="btn-clean-view" title="Clean View — hide HUD for 100% full-screen 3D" aria-label="Toggle Clean View">
+          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true">
+            <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>
+            <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.9"/>
+          </svg>
         </button>
 
-        <div class="select-wrap" title="Switch between saved 3D room scans">
-          <select id="saved-scans-select" class="hud-select" aria-label="Saved Scans">
-            <option value="">No scans loaded</option>
-          </select>
-        </div>
-
-        <button type="button" class="hud-btn btn-secondary" id="btn-upload-room" title="Load a downloaded .ply or .glb room file">
-          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M12 16V4m0 0l-4 4m4-4l4 4M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          <span>Load File (.PLY/.GLB)</span>
-        </button>
-        <input type="file" id="room-file-input" accept=".ply,.glb" class="hidden" />
-
-        <button type="button" class="hud-btn btn-toggle" id="btn-place-laptop" title="Click anywhere in the 3D room to place or move the Virtual Laptop">
-          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M4 6a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v10H4V6zm-2 12h20l-1.5 2h-17L2 18z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-          <span>Place Laptop</span>
-        </button>
-
-        <button type="button" class="hud-btn btn-toggle" id="btn-toggle-grid" title="Toggle 2D A* Occupancy Grid Overlay (Green = Free, Red = Obstacle)">
-          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M3 3h18v18H3V3zm0 6h18M3 15h18M9 3v18M15 3v18" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
-          <span>Grid Overlay</span>
-        </button>
-
-        <button type="button" class="hud-btn btn-settings-trigger" id="btn-open-settings" title="Settings &amp; BYOK LLM Configuration" aria-label="Open Settings">
-          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm7.4-3a7.4 7.4 0 0 0-.1-1l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L14.8 3h-5.6l-.4 2.9a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.4 7.4 0 0 0 1.7 1l.4 2.9h5.6l.4-2.9a7.4 7.4 0 0 0 1.7-1l2.4 1 2-3.4-2-1.6c.1-.3.1-.7.1-1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-          <span class="settings-btn-label">BYOK / LLM</span>
+        <button type="button" class="top-icon-btn btn-settings-trigger" id="btn-open-settings" title="Settings &amp; BYOK LLM Configuration" aria-label="Open Settings" aria-expanded="false" aria-controls="settings-drawer">
+          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true">
+            <path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm7.4-3a7.4 7.4 0 0 0-.1-1l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L14.8 3h-5.6l-.4 2.9a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.4 7.4 0 0 0 1.7 1l.4 2.9h5.6l.4-2.9a7.4 7.4 0 0 0 1.7-1l2.4 1 2-3.4-2-1.6c.1-.3.1-.7.1-1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+          </svg>
         </button>
       </div>
     </header>
 
-    <!-- LOUD HUD Alert Banners -->
+    <!-- Non-Intrusive Slim Alert Pills -->
     <section id="alert-stack" aria-live="polite">
-      <!-- Intel RealSense D435i Missing Banner -->
       <div class="hud-banner banner-amber hidden" id="banner-no-camera" role="alert">
         <div class="banner-body">
-          <span class="banner-tag">HARDWARE</span>
-          <span class="banner-msg" id="banner-no-camera-msg">
-            Intel RealSense D435i not detected on USB 3.0. Connect your camera to scan your real room, or load the 3D Sample Studio Room immediately.
-          </span>
+          <span class="banner-tag">D435i</span>
+          <span class="banner-msg" id="banner-no-camera-msg">No USB D435i detected — load a saved scan or Sample Room.</span>
         </div>
         <div class="banner-actions">
-          <button type="button" class="banner-btn banner-btn-primary" id="btn-banner-sample">Load Sample Room</button>
+          <button type="button" class="banner-btn banner-btn-primary" id="btn-banner-sample">Sample</button>
           <button type="button" class="banner-dismiss" data-dismiss="banner-no-camera" aria-label="Dismiss">&times;</button>
         </div>
       </div>
 
-      <!-- LLM Unreachable Banner -->
       <div class="hud-banner banner-danger hidden" id="banner-llm-error" role="alert">
         <div class="banner-body">
-          <span class="banner-tag">LLM UNREACHABLE</span>
-          <span class="banner-msg" id="banner-llm-error-msg">
-            Configured LLM endpoint is unreachable. Check your API URL/key in Settings or enable Demo Mode to test local 3D navigation &amp; tools offline.
-          </span>
+          <span class="banner-tag">LLM</span>
+          <span class="banner-msg" id="banner-llm-error-msg">LLM unreachable — check Settings or enable Demo Mode.</span>
         </div>
         <div class="banner-actions">
-          <button type="button" class="banner-btn banner-btn-primary" id="btn-banner-settings">Open Settings</button>
-          <button type="button" class="banner-btn banner-btn-amber" id="btn-banner-demo">Enable Demo Mode</button>
+          <button type="button" class="banner-btn banner-btn-primary" id="btn-banner-settings">Settings</button>
+          <button type="button" class="banner-btn banner-btn-amber" id="btn-banner-demo">Demo</button>
           <button type="button" class="banner-dismiss" data-dismiss="banner-llm-error" aria-label="Dismiss">&times;</button>
         </div>
       </div>
 
-      <!-- Interactive Place Laptop Mode Banner -->
       <div class="hud-banner banner-cyan hidden" id="banner-place-laptop" role="status">
         <div class="banner-body">
-          <span class="banner-tag">PLACE LAPTOP</span>
-          <span class="banner-msg">
-            Click anywhere on a desk, table, or floor inside the 3D room to position the Virtual Laptop. Press <strong>Esc</strong> to cancel.
-          </span>
+          <span class="banner-tag">LAPTOP</span>
+          <span class="banner-msg">Tap any desk, table, or floor spot in the 3D room to place the Virtual Laptop.</span>
         </div>
         <div class="banner-actions">
           <button type="button" class="banner-btn" id="btn-cancel-place-laptop">Cancel</button>
@@ -136,28 +110,259 @@
       </div>
     </section>
 
-    <!-- Camera Preset Bar -->
-    <nav class="camera-preset-bar glass-panel" id="camera-preset-bar" aria-label="Camera Presets">
-      <button type="button" class="preset-btn active" data-camera="free" title="Left-drag orbit, right-drag pan, scroll zoom">Free Orbit</button>
-      <button type="button" class="preset-btn" data-camera="follow" title="Follow avatar smoothly around furniture">Follow Agent</button>
-      <button type="button" class="preset-btn" data-camera="overview" title="Tactical dollhouse overview of room &amp; A* path">Overview</button>
-      <button type="button" class="preset-btn" data-camera="laptop" title="Zoom right up to the 3D Virtual Laptop display">Zoom to Laptop</button>
-    </nav>
+    <!-- Compact Laptop Browser Dock Pill -->
+    <button type="button" class="laptop-dock-pill glass-panel hidden" id="laptop-dock-pill" title="Expand Interactive Virtual Laptop Browser">
+      <span class="laptop-dock-dot"></span>
+      <span class="laptop-dock-label" id="laptop-dock-label">Laptop</span>
+      <span class="laptop-dock-cta">Open</span>
+    </button>
 
-    <!-- Left Collapsible Live Action Feed & Room Objects Panel -->
-    <aside class="side-panel glass-panel" id="side-panel">
-      <div class="side-panel-header">
-        <div class="side-title-group">
-          <span class="side-title">Spatial Telemetry &amp; Feed</span>
-          <span class="scene-meta-badge" id="scene-meta-badge">No Scan</span>
+    <!-- Expandable Interactive Laptop Browser Overlay -->
+    <section class="laptop-overlay glass-panel hidden" id="laptop-overlay" aria-label="Virtual Laptop Browser">
+      <div class="laptop-header">
+        <div class="laptop-title-wrap">
+          <span class="laptop-status-dot"></span>
+          <span class="laptop-window-title" id="laptop-window-title">Virtual Laptop Display</span>
         </div>
-        <button type="button" class="icon-mini-btn" id="btn-toggle-feed" title="Collapse or expand panel" aria-label="Toggle telemetry panel">
-          <span id="feed-toggle-chevron">&#x25C0;</span>
-        </button>
+        <div class="laptop-header-actions">
+          <button type="button" class="mini-hud-btn" id="btn-laptop-zoom-3d" title="Focus 3D camera on the Virtual Laptop">Focus 3D</button>
+          <a href="#" target="_blank" rel="noopener noreferrer" class="mini-hud-btn btn-external hidden" id="laptop-external-link">
+            Browser &#x2197;
+          </a>
+          <button type="button" class="icon-mini-btn" id="btn-collapse-laptop" title="Collapse overlay">&minus;</button>
+          <button type="button" class="icon-mini-btn" id="btn-close-laptop" title="Hide overlay">&times;</button>
+        </div>
       </div>
 
-      <div class="side-panel-body" id="side-panel-body">
-        <!-- Quick Telemetry Strip -->
+      <form class="laptop-url-bar" id="laptop-browse-form">
+        <input type="text" id="laptop-url-input" placeholder="Search query or https:// URL on Virtual Laptop..." autocomplete="off" />
+        <button type="submit" class="mini-hud-btn btn-cyan">Go</button>
+      </form>
+
+      <div class="laptop-tabs" role="tablist">
+        <button type="button" class="laptop-tab active" data-laptop-tab="results" role="tab">Results <span class="tab-count" id="laptop-results-count">0</span></button>
+        <button type="button" class="laptop-tab" data-laptop-tab="iframe" role="tab">Live Embed</button>
+        <button type="button" class="laptop-tab" data-laptop-tab="summary" role="tab">Summary</button>
+      </div>
+
+      <div class="laptop-body">
+        <div class="laptop-pane active" id="laptop-pane-results">
+          <div class="laptop-results-list" id="laptop-results-list">
+            <div class="empty-hint">Ask the agent to search the web or browse a URL on the virtual laptop.</div>
+          </div>
+        </div>
+
+        <div class="laptop-pane" id="laptop-pane-iframe">
+          <div class="iframe-fallback-banner hidden" id="iframe-blocked-notice">
+            <div>
+              <strong>Embedding restricted by site headers</strong> (X-Frame-Options / CSP). Use the external browser link or Summary tab.
+            </div>
+            <div class="iframe-fallback-actions">
+              <a href="#" target="_blank" rel="noopener noreferrer" class="banner-btn banner-btn-primary" id="iframe-fallback-link">Open in Browser &#x2197;</a>
+              <button type="button" class="banner-btn" id="btn-switch-summary">Summary</button>
+            </div>
+          </div>
+          <div class="iframe-wrap" id="laptop-iframe-wrap">
+            <iframe id="laptop-iframe" title="Virtual Laptop Live Web Preview" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer"></iframe>
+            <div class="iframe-placeholder" id="laptop-iframe-placeholder">No URL loaded yet. Click a search result or enter a URL above.</div>
+          </div>
+        </div>
+
+        <div class="laptop-pane" id="laptop-pane-summary">
+          <div class="summary-meta" id="laptop-summary-meta"></div>
+          <article class="summary-content" id="laptop-summary-text">
+            No webpage summary extracted yet.
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom Spatial Controls: Auto-Fading Subtitle + Compact Camera Strip + Slim Command Dock -->
+    <footer class="prompt-dock" id="prompt-dock">
+      <!-- Auto-Fading Ephemeral Subtitle (collapses 6s after speech/reply) -->
+      <div class="subtitle-bar glass-panel hidden" id="subtitle-bar" role="status" aria-live="polite">
+        <div class="voice-bars" id="subtitle-voice-bars" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <span class="subtitle-role" id="subtitle-role">ROOMTWIN SWARM</span>
+        <span class="subtitle-text" id="subtitle-text"></span>
+        <button type="button" class="text-mini-btn hidden" id="btn-stop-tts" title="Stop speech">Stop</button>
+      </div>
+
+      <!-- Minimal Floating 4-Button Camera Strip (height: 30px) -->
+      <nav class="camera-preset-bar glass-panel" id="camera-preset-bar" aria-label="Camera Presets">
+        <button type="button" class="preset-btn active" data-camera="free" title="Free Orbit: drag to orbit, scroll/pinch to zoom">Orbit</button>
+        <button type="button" class="preset-btn" data-camera="follow" title="Follow Agent smoothly around the room">Agent</button>
+        <button type="button" class="preset-btn" data-camera="overview" title="Dollhouse top-down overview &amp; A* path">Map</button>
+        <button type="button" class="preset-btn" data-camera="laptop" title="Zoom to the 3D Virtual Laptop display">Laptop</button>
+      </nav>
+
+      <!-- Single-Row Slim Bottom Command Dock (~50px tall) + Floating Persona Popover -->
+      <div class="prompt-bar-wrap">
+        <!-- Floating 4-Persona Popover (hidden by default, toggled by #btn-persona-cycle) -->
+        <div class="persona-popover glass-panel hidden" id="persona-switcher" role="menu" aria-label="Select Agent Persona">
+          <div class="persona-popover-header">
+            <span>Active Persona</span>
+            <span class="persona-tagline" id="persona-tagline">Unified spatial coordinator</span>
+          </div>
+          <div class="persona-pills-row">
+            <button type="button" class="persona-pill active" data-persona="swarm" style="--pill-color: #00f0ff" role="menuitemradio" aria-checked="true" aria-pressed="true">
+              <span class="persona-dot"></span>
+              <span class="persona-pill-meta">
+                <span class="persona-pill-name">Swarm</span>
+                <span class="persona-pill-sub">Unified spatial coordinator</span>
+              </span>
+            </button>
+            <button type="button" class="persona-pill" data-persona="ada" style="--pill-color: #c084fc" role="menuitemradio" aria-checked="false" aria-pressed="false">
+              <span class="persona-dot"></span>
+              <span class="persona-pill-meta">
+                <span class="persona-pill-name">Ada</span>
+                <span class="persona-pill-sub">Creative spatial architect</span>
+              </span>
+            </button>
+            <button type="button" class="persona-pill" data-persona="turing" style="--pill-color: #10b981" role="menuitemradio" aria-checked="false" aria-pressed="false">
+              <span class="persona-dot"></span>
+              <span class="persona-pill-meta">
+                <span class="persona-pill-name">Turing</span>
+                <span class="persona-pill-sub">Systems &amp; security analyst</span>
+              </span>
+            </button>
+            <button type="button" class="persona-pill" data-persona="knuth" style="--pill-color: #ffb020" role="menuitemradio" aria-checked="false" aria-pressed="false">
+              <span class="persona-dot"></span>
+              <span class="persona-pill-meta">
+                <span class="persona-pill-name">Knuth</span>
+                <span class="persona-pill-sub">Master engineer &amp; builder</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <form class="prompt-bar glass-panel" id="prompt-form">
+          <button type="button" class="persona-chip" id="btn-persona-cycle" title="Switch active agent persona" aria-haspopup="menu" aria-expanded="false" aria-controls="persona-switcher">
+            <span class="persona-chip-dot"></span>
+            <span id="persona-chip-name">Swarm</span>
+            <span class="persona-chip-caret" aria-hidden="true">&#x25BE;</span>
+          </button>
+
+          <input
+            type="text"
+            id="prompt-input"
+            class="prompt-input"
+            placeholder="Ask Swarm..."
+            autocomplete="off"
+          />
+
+          <button type="button" class="ptt-btn" id="btn-ptt" title="Push-To-Talk Voice (tap or hold Spacebar)" aria-label="Voice Push-To-Talk">
+            <svg viewBox="0 0 24 24" class="ptt-icon" aria-hidden="true">
+              <path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zm-6 9a6 6 0 0 0 12 0m-6 6v3m-4 0h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>
+            <span class="sr-only" id="ptt-label">PTT</span>
+          </button>
+
+          <button type="submit" class="send-btn" id="btn-send" title="Send command" aria-label="Send command">
+            <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true">
+              <path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </form>
+      </div>
+    </footer>
+
+    <!-- Toast Stack -->
+    <div id="toast-container" aria-live="polite"></div>
+
+    <!-- Slide-Left Room & Tools Drawer Backdrop -->
+    <div class="drawer-backdrop hidden" id="tools-backdrop"></div>
+
+    <!-- Slide-Left Room, Scan & Telemetry Drawer (CLOSED by default) -->
+    <aside class="tools-drawer glass-panel" id="tools-drawer" aria-hidden="true" aria-label="Room and Spatial Tools">
+      <div class="drawer-header">
+        <div class="drawer-title-stack">
+          <div class="drawer-title-row">
+            <h2>Room &amp; Tools</h2>
+            <span class="scene-meta-badge" id="scene-meta-badge">No Scan</span>
+          </div>
+          <div class="drawer-status-row">
+            <span class="ws-pill ws-connecting" id="ws-status-pill" title="Realtime Event Stream">
+              <span class="pill-indicator"></span>
+              <span id="ws-status-text">SYNC</span>
+            </span>
+            <button type="button" class="drawer-status-chip" id="drawer-d435i-btn" title="Refresh D435i camera status">
+              <span>D435i:</span> <strong id="drawer-d435i-status">Checking...</strong>
+            </button>
+            <button type="button" class="drawer-status-chip" id="drawer-llm-btn" title="Open Settings">
+              <span>LLM:</span> <strong id="drawer-llm-status">Checking...</strong>
+            </button>
+          </div>
+        </div>
+        <button type="button" class="icon-mini-btn" id="btn-close-tools" aria-label="Close Room and Tools">&times;</button>
+      </div>
+
+      <div class="drawer-body tools-drawer-body">
+        <!-- 3D View Mode Segmented Control -->
+        <div class="panel-section">
+          <div class="section-header">
+            <span>3D View Mode</span>
+            <span class="section-hint">Instant renderer switch</span>
+          </div>
+          <div class="segmented-control" id="render-mode-group" role="group" aria-label="3D Render Mode">
+            <button type="button" class="seg-btn active" data-render-mode="architectural" aria-pressed="true">3D Room</button>
+            <button type="button" class="seg-btn" data-render-mode="hybrid" aria-pressed="false">Hybrid</button>
+            <button type="button" class="seg-btn" data-render-mode="points" aria-pressed="false">Raw Points</button>
+          </div>
+        </div>
+
+        <!-- Room Scans & File Sources -->
+        <div class="panel-section">
+          <div class="section-header">
+            <span>3D Room Scans</span>
+            <span class="section-hint">Switch, upload, or capture</span>
+          </div>
+
+          <select id="saved-scans-select" class="form-control drawer-select" aria-label="Saved Scans">
+            <option value="">No scans loaded</option>
+          </select>
+
+          <div class="tools-btn-grid">
+            <button type="button" class="hud-btn btn-secondary" id="btn-upload-room" title="Load a downloaded .ply or .glb room file">
+              <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M12 16V4m0 0l-4 4m4-4l4 4M4 17v2a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Load .PLY/.GLB</span>
+            </button>
+            <input type="file" id="room-file-input" accept=".ply,.glb" class="hidden" />
+
+            <button type="button" class="hud-btn btn-secondary" id="btn-sample-room" title="Load deterministic 3D sample studio room">
+              <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M12 3l9 4.5v9L12 21l-9-4.5v-9L12 3zm0 0v18m9-13.5L12 12 3 7.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+              <span>Sample Room</span>
+            </button>
+
+            <button type="button" class="hud-btn btn-primary" id="btn-scan-room" title="Capture a real 3D room scan with Intel RealSense D435i">
+              <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <span>Scan D435i</span>
+            </button>
+
+            <button type="button" class="hud-btn btn-vision" id="btn-redetect-objects" title="Re-run AI Vision or 3D geometric wall &amp; furniture detection on the active scan">
+              <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M12 3l1.9 4.6L19 9.5l-4.2 3.2 1.4 4.8L12 14.8 7.8 17.5l1.4-4.8L5 9.5l5.1-1.9L12 3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+              <span>AI Detect Objects</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Room Placement & Overlay Toggles -->
+        <div class="panel-section">
+          <div class="tools-btn-grid">
+            <button type="button" class="hud-btn btn-toggle" id="btn-place-laptop" title="Tap anywhere in the 3D room to position the Virtual Laptop">
+              <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M4 6a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v10H4V6zm-2 12h20l-1.5 2h-17L2 18z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+              <span>Place Laptop</span>
+            </button>
+
+            <button type="button" class="hud-btn btn-toggle" id="btn-toggle-grid" title="Toggle 2D A* Occupancy Grid Overlay">
+              <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M3 3h18v18H3V3zm0 6h18M3 15h18M9 3v18M15 3v18" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+              <span>Grid Overlay</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Spatial Telemetry Strip -->
         <div class="telemetry-grid">
           <div class="tele-cell">
             <span class="tele-label">Avatar Pose</span>
@@ -173,11 +378,11 @@
           </div>
         </div>
 
-        <!-- Room Object Chips -->
+        <!-- Detected Room Objects -->
         <div class="panel-section">
           <div class="section-header">
             <span>Detected Room Objects</span>
-            <span class="section-hint">Click to walk &amp; inspect</span>
+            <span class="section-hint">Tap to walk &amp; inspect</span>
           </div>
           <div class="object-chips" id="room-objects-chips">
             <div class="empty-hint">Load a room scan or sample room to see objects.</div>
@@ -193,157 +398,22 @@
           <div class="action-feed" id="action-feed">
             <div class="feed-item feed-system">
               <div class="feed-meta"><span>SYSTEM</span><span>READY</span></div>
-              <div class="feed-text">RoomTwin Agent HUD initialized. Load a scan or speak/type a command below.</div>
+              <div class="feed-text">RoomTwin spatial HUD ready.</div>
             </div>
           </div>
         </div>
       </div>
     </aside>
 
-    <!-- Collapsed Side Panel Re-open Tab -->
-    <button type="button" class="side-panel-tab glass-panel hidden" id="btn-reopen-feed" title="Open Spatial Telemetry &amp; Action Feed">
-      <span>&#x25B6;</span>
-      <span>Feed</span>
-    </button>
-
-    <!-- Compact Laptop Browser Dock Pill (when overlay is collapsed) -->
-    <button type="button" class="laptop-dock-pill glass-panel hidden" id="laptop-dock-pill" title="Expand Interactive Virtual Laptop Browser">
-      <span class="laptop-dock-dot"></span>
-      <span class="laptop-dock-label" id="laptop-dock-label">Virtual Laptop Ready</span>
-      <span class="laptop-dock-cta">Expand</span>
-    </button>
-
-    <!-- Expandable Interactive Laptop Browser Overlay -->
-    <section class="laptop-overlay glass-panel hidden" id="laptop-overlay" aria-label="Virtual Laptop Browser">
-      <div class="laptop-header">
-        <div class="laptop-title-wrap">
-          <span class="laptop-status-dot"></span>
-          <span class="laptop-window-title" id="laptop-window-title">Virtual Laptop Display</span>
-        </div>
-        <div class="laptop-header-actions">
-          <button type="button" class="mini-hud-btn" id="btn-laptop-zoom-3d" title="Focus 3D camera on the Virtual Laptop">Focus 3D</button>
-          <a href="#" target="_blank" rel="noopener noreferrer" class="mini-hud-btn btn-external hidden" id="laptop-external-link">
-            Open in Browser &#x2197;
-          </a>
-          <button type="button" class="icon-mini-btn" id="btn-collapse-laptop" title="Collapse overlay">&minus;</button>
-          <button type="button" class="icon-mini-btn" id="btn-close-laptop" title="Hide overlay">&times;</button>
-        </div>
-      </div>
-
-      <form class="laptop-url-bar" id="laptop-browse-form">
-        <input type="text" id="laptop-url-input" placeholder="Search query or https:// URL on Virtual Laptop..." autocomplete="off" />
-        <button type="submit" class="mini-hud-btn btn-cyan">Go</button>
-      </form>
-
-      <div class="laptop-tabs" role="tablist">
-        <button type="button" class="laptop-tab active" data-laptop-tab="results" role="tab">Search Results <span class="tab-count" id="laptop-results-count">0</span></button>
-        <button type="button" class="laptop-tab" data-laptop-tab="iframe" role="tab">Live Embed</button>
-        <button type="button" class="laptop-tab" data-laptop-tab="summary" role="tab">Readable Summary</button>
-      </div>
-
-      <div class="laptop-body">
-        <!-- Tab 1: Search Results -->
-        <div class="laptop-pane active" id="laptop-pane-results">
-          <div class="laptop-results-list" id="laptop-results-list">
-            <div class="empty-hint">Ask the agent to search the web or browse a URL on the virtual laptop.</div>
-          </div>
-        </div>
-
-        <!-- Tab 2: Live Embedded iframe + X-Frame-Options fallback -->
-        <div class="laptop-pane" id="laptop-pane-iframe">
-          <div class="iframe-fallback-banner hidden" id="iframe-blocked-notice">
-            <div>
-              <strong>Embedding restricted by site headers</strong> (X-Frame-Options / CSP). Use the external browser link or Readable Summary tab.
-            </div>
-            <div class="iframe-fallback-actions">
-              <a href="#" target="_blank" rel="noopener noreferrer" class="banner-btn banner-btn-primary" id="iframe-fallback-link">Open in Browser &#x2197;</a>
-              <button type="button" class="banner-btn" id="btn-switch-summary">Readable Summary</button>
-            </div>
-          </div>
-          <div class="iframe-wrap" id="laptop-iframe-wrap">
-            <iframe id="laptop-iframe" title="Virtual Laptop Live Web Preview" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" referrerpolicy="no-referrer"></iframe>
-            <div class="iframe-placeholder" id="laptop-iframe-placeholder">No URL loaded yet. Click a search result or enter a URL above.</div>
-          </div>
-        </div>
-
-        <!-- Tab 3: Server-Side Readable Summary -->
-        <div class="laptop-pane" id="laptop-pane-summary">
-          <div class="summary-meta" id="laptop-summary-meta"></div>
-          <article class="summary-content" id="laptop-summary-text">
-            No webpage summary extracted yet.
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <!-- Bottom Prompt & Voice Bar -->
-    <footer class="prompt-dock">
-      <!-- Live Subtitle / Transcript Line -->
-      <div class="subtitle-bar glass-panel hidden" id="subtitle-bar">
-        <div class="voice-bars" id="subtitle-voice-bars" aria-hidden="true">
-          <span></span><span></span><span></span><span></span><span></span>
-        </div>
-        <span class="subtitle-role" id="subtitle-role">ROOMTWIN SWARM</span>
-        <span class="subtitle-text" id="subtitle-text"></span>
-        <button type="button" class="text-mini-btn hidden" id="btn-stop-tts" title="Stop speech">Stop</button>
-      </div>
-
-      <!-- Cyberdeck Persona Switcher (1-Tap Agent Selection) -->
-      <div class="persona-switcher glass-panel" id="persona-switcher" role="group" aria-label="Cyberdeck Persona Switcher">
-        <div class="persona-pills-row">
-          <button type="button" class="persona-pill active" data-persona="swarm" style="--pill-color: #00f0ff" aria-pressed="true" title="RoomTwin Swarm — Unified spatial coordinator">
-            <span class="persona-dot"></span>
-            <span>Swarm</span>
-          </button>
-          <button type="button" class="persona-pill" data-persona="ada" style="--pill-color: #c084fc" aria-pressed="false" title="Ada Lovelace — Creative spatial architect">
-            <span class="persona-dot"></span>
-            <span>Ada</span>
-          </button>
-          <button type="button" class="persona-pill" data-persona="turing" style="--pill-color: #10b981" aria-pressed="false" title="Alan Turing — Systems &amp; security analyst">
-            <span class="persona-dot"></span>
-            <span>Turing</span>
-          </button>
-          <button type="button" class="persona-pill" data-persona="knuth" style="--pill-color: #ffb020" aria-pressed="false" title="Donald Knuth — Master engineer &amp; builder">
-            <span class="persona-dot"></span>
-            <span>Knuth</span>
-          </button>
-        </div>
-        <span class="persona-tagline" id="persona-tagline">Unified spatial coordinator</span>
-      </div>
-
-      <form class="prompt-bar glass-panel" id="prompt-form">
-        <button type="button" class="ptt-btn" id="btn-ptt" title="Push-To-Talk Voice (click to toggle, or hold Spacebar)">
-          <svg viewBox="0 0 24 24" class="ptt-icon" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zm-6 9a6 6 0 0 0 12 0m-6 6v3m-4 0h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-          <span class="ptt-label" id="ptt-label">PTT</span>
-        </button>
-
-        <input
-          type="text"
-          id="prompt-input"
-          class="prompt-input"
-          placeholder="Command your embodied AI (e.g. 'Walk to the couch and measure it', 'Open the laptop and search RealSense D435i')..."
-          autocomplete="off"
-        />
-
-        <button type="submit" class="send-btn" id="btn-send" title="Send command">
-          <span>Send</span>
-          <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M22 2L11 13M22 2l-7 20-4-9-9-4 20-7z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-      </form>
-    </footer>
-
-    <!-- Toast Stack -->
-    <div id="toast-container" aria-live="polite"></div>
-
-    <!-- Settings Drawer Backdrop -->
+    <!-- Slide-Right Settings Drawer Backdrop -->
     <div class="drawer-backdrop hidden" id="settings-backdrop"></div>
 
-    <!-- Slide-Over Settings Drawer -->
+    <!-- Slide-Right BYOK Settings Drawer (CLOSED by default) -->
     <aside class="settings-drawer glass-panel" id="settings-drawer" aria-hidden="true" aria-label="Settings">
       <div class="drawer-header">
         <div>
           <h2>RoomTwin Settings</h2>
-          <p class="drawer-subtitle">BYOK LLM Gateway, Camera &amp; Embodied Controls</p>
+          <p class="drawer-subtitle">BYOK LLM Gateway, Voice &amp; Embodied Controls</p>
         </div>
         <button type="button" class="icon-mini-btn" id="btn-close-settings" aria-label="Close Settings">&times;</button>
       </div>
@@ -390,7 +460,7 @@
           </div>
           <div class="key-input-row">
             <input type="password" id="cfg-api-key" class="form-control" placeholder="Paste your Google AI Studio Gemini API key" autocomplete="new-password" />
-            <button type="button" class="hud-btn btn-danger-outline" id="btn-clear-key" title="Remove stored API key">Clear Key</button>
+            <button type="button" class="hud-btn btn-danger-outline" id="btn-clear-key" title="Remove stored API key">Clear</button>
           </div>
           <small class="form-hint" id="cfg-api-key-hint">Paste your Google AI Studio Gemini API key. Raw secrets are never returned by the server.</small>
         </div>
@@ -403,11 +473,19 @@
           <div class="model-input-row">
             <input type="text" id="cfg-model-name" class="form-control" list="cfg-model-suggestions" placeholder="gemini-2.5-flash" autocomplete="off" />
             <datalist id="cfg-model-suggestions"></datalist>
-            <button type="button" class="hud-btn btn-secondary btn-fetch-models" id="btn-fetch-models" title="Query GET /models on the configured provider using your saved or entered key">Fetch Models</button>
+            <button type="button" class="hud-btn btn-secondary btn-fetch-models" id="btn-fetch-models" title="Query GET /models on the configured provider">Fetch Models</button>
+          </div>
+
+          <!-- Smart Inline Non-Chat Model Warning Guard -->
+          <div class="model-warning-card hidden" id="cfg-model-warning" role="alert">
+            <div class="model-warning-text" id="cfg-model-warning-text">
+              This looks like a TTS/media model and won't work for agent chat — click to switch to gemini-2.5-flash.
+            </div>
+            <button type="button" class="banner-btn banner-btn-amber" id="btn-fix-nonchat-model">Switch to gemini-2.5-flash</button>
           </div>
         </div>
 
-        <!-- Advanced Mode & Base URL (auto-filled by presets, editable for power users) -->
+        <!-- Advanced Mode & Base URL -->
         <details class="advanced-settings" id="cfg-advanced-details">
           <summary class="advanced-summary">
             <span>Advanced (Mode &amp; Base URL)</span>
@@ -437,7 +515,7 @@
 
         <div class="form-group">
           <label for="cfg-system-prompt">System Prompt</label>
-          <textarea id="cfg-system-prompt" class="form-control" rows="4" placeholder="Embodied 3D room twin assistant instructions..."></textarea>
+          <textarea id="cfg-system-prompt" class="form-control" rows="3" placeholder="Embodied 3D room twin assistant instructions..."></textarea>
         </div>
 
         <div class="toggle-card">
@@ -454,7 +532,7 @@
           <label class="switch-row" for="cfg-demo-mode">
             <div>
               <strong>Demo Mode (Offline Local Tools)</strong>
-              <div class="switch-desc">Off by default. When enabled, runs real A* walking, object inspection, and laptop browsing without calling an external LLM.</div>
+              <div class="switch-desc">Off by default. Runs real A* walking, object inspection, and laptop browsing without calling an external LLM.</div>
             </div>
             <input type="checkbox" id="cfg-demo-mode" class="toggle-input" />
           </label>
@@ -467,7 +545,7 @@
             <label for="cfg-tts-voice">Browser TTS Voice</label>
             <label class="inline-check">
               <input type="checkbox" id="cfg-tts-enabled" checked />
-              <span>Voice Output Enabled</span>
+              <span>Voice Output</span>
             </label>
           </div>
           <select id="cfg-tts-voice" class="form-control">

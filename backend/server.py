@@ -16,7 +16,7 @@ from fastapi import Body, FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.agent import AgentOrchestrator
+from backend.agent import AgentOrchestrator, is_non_chat_model
 from backend.config import PERSONA_CATALOG, PROVIDER_PRESETS, AppConfig, ConfigStore
 from backend.memory import SessionMemory
 from backend.scanner import RoomScanner
@@ -113,6 +113,7 @@ def create_app(
     app.state.tools = tool_registry
     app.state.orchestrator = agent
     app.state.hub = hub
+    app.state.bg_tasks: set[asyncio.Task[Any]] = set()
 
     if static_dir.is_dir():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -385,8 +386,86 @@ def create_app(
             status_code = 404 if result.get("code") == "unknown_ingest_session" else 400
             return JSONResponse(status_code=status_code, content=result)
 
+        scan_id = str(result.get("scan_id") or "")
         tool_registry.reset_poses()
-        await hub.broadcast({"type": "scene_updated", "scan_id": result.get("scan_id")})
+        await hub.broadcast({"type": "scene_updated", "scan_id": scan_id})
+
+        # Auto-run AI Vision object detection asynchronously if a chat-capable BYOK key is configured
+        cfg = cfg_store.load()
+        if (
+            scan_id
+            and not cfg.demo_mode
+            and cfg.mode == "openai_compatible"
+            and bool(cfg.api_key)
+            and bool(cfg.base_url)
+            and bool(cfg.model_name)
+            and not is_non_chat_model(cfg.model_name)
+            and int(result.get("keyframe_count", 0)) > 0
+        ):
+            async def _auto_vision_task(target_scan_id: str, snapshot_cfg: AppConfig) -> None:
+                try:
+                    vis_res = await asyncio.wait_for(
+                        room_scanner.detect_objects_with_vision(
+                            scan_id=target_scan_id,
+                            config=snapshot_cfg,
+                            transport=transport,
+                        ),
+                        timeout=35.0,
+                    )
+                    if vis_res.get("ok") and vis_res.get("method") == "ai_vision":
+                        tool_registry.reset_poses()
+                        await hub.broadcast(
+                            {
+                                "type": "scene_updated",
+                                "scan_id": target_scan_id,
+                                "method": "ai_vision",
+                            }
+                        )
+                except Exception:
+                    # Graceful fallback: geometric 3D scene is already saved and active
+                    return
+
+            task = asyncio.create_task(_auto_vision_task(scan_id, cfg))
+            app.state.bg_tasks.add(task)
+            task.add_done_callback(app.state.bg_tasks.discard)
+            result["vision_detection_queued"] = True
+
+        return result
+
+    @app.post("/api/scanner/redetect")
+    async def api_scanner_redetect(payload: Optional[dict[str, Any]] = Body(default=None)) -> Any:
+        body = payload or {}
+        scan_id = str(body.get("scan_id") or room_scanner.get_active_scan_id() or "").strip()
+        use_vision = bool(body.get("use_vision", True))
+
+        if not scan_id:
+            return JSONResponse(
+                status_code=404,
+                content={"ok": False, "code": "no_active_scan", "error": "No active scan loaded to redetect."},
+            )
+
+        cfg = cfg_store.load()
+        if use_vision:
+            result = await room_scanner.detect_objects_with_vision(
+                scan_id=scan_id,
+                config=cfg,
+                transport=transport,
+            )
+        else:
+            result = await asyncio.to_thread(room_scanner.reconstruct_scan, scan_id)
+
+        if not result.get("ok"):
+            status_code = 404 if result.get("code") in ("scan_not_found", "no_active_scan") else 400
+            return JSONResponse(status_code=status_code, content=result)
+
+        tool_registry.reset_poses()
+        await hub.broadcast(
+            {
+                "type": "scene_updated",
+                "scan_id": result.get("scan_id"),
+                "method": result.get("method"),
+            }
+        )
         return result
 
     @app.post("/api/scans/{scan_id}/activate")
