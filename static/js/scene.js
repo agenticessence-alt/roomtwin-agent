@@ -26,6 +26,39 @@
     return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
   }
 
+  function parseColorHex(hexStr, fallback) {
+    const fb = fallback !== undefined ? (Number(fallback) & 0xffffff) : 0x00f0ff;
+    if (typeof hexStr === 'number' && Number.isFinite(hexStr)) {
+      return hexStr & 0xffffff;
+    }
+    if (typeof hexStr === 'string') {
+      let clean = hexStr.trim().replace(/^#/, '').replace(/^0x/i, '');
+      if (clean.length === 3 && /^[0-9a-fA-F]{3}$/.test(clean)) {
+        clean = clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2];
+      }
+      if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+        return parseInt(clean, 16) & 0xffffff;
+      }
+    }
+    return fb;
+  }
+
+  function hexToRgbObj(hex) {
+    const n = Number(hex) & 0xffffff;
+    return {
+      r: (n >> 16) & 255,
+      g: (n >> 8) & 255,
+      b: n & 255
+    };
+  }
+
+  function rgbObjToHex(rgb) {
+    const r = clamp(Math.round(rgb.r), 0, 255);
+    const g = clamp(Math.round(rgb.g), 0, 255);
+    const b = clamp(Math.round(rgb.b), 0, 255);
+    return (r << 16) | (g << 8) | b;
+  }
+
   function clamp(val, min, max) {
     return Math.max(min, Math.min(max, val));
   }
@@ -129,6 +162,14 @@
       this._contextLost = false;
       this.floorY = 0;
       this.agentState = 'idle';
+      this._personaColorHex = 0x00f0ff;
+      this._personaColorCurrent = null;
+      this._personaColorTarget = null;
+      this._avatarColorCurrent = null;
+      this._avatarColorTarget = null;
+      this._avatarRgb2D = hexToRgbObj(0x00f0ff);
+      this._personaRgb2D = hexToRgbObj(0x00f0ff);
+      this._lastDt2D = 0.016;
       this.mouthAmplitude = 0;
       this.cameraMode = 'free';
       this.placementMode = false;
@@ -236,6 +277,10 @@
 
         this._buildEnvironment();
         this._buildAvatar();
+        this._personaColorCurrent = new THREE.Color(this._personaColorHex);
+        this._personaColorTarget = new THREE.Color(this._personaColorHex);
+        this._avatarColorCurrent = new THREE.Color(this._personaColorHex);
+        this._avatarColorTarget = new THREE.Color(this._personaColorHex);
         this._buildVirtualLaptop();
         this._buildPlacementGhost();
         this._bindControls();
@@ -1387,6 +1432,7 @@
         this._rafId = requestAnimationFrame(tick);
         const dt = Math.min(0.05, Math.max(0.001, (now - lastNow) / 1000));
         lastNow = now;
+        this._lastDt2D = dt;
         this._elapsed += dt;
 
         this._updateAvatarKinematics(dt);
@@ -1672,7 +1718,20 @@
       {
         const ap = this._worldToScreen2D(this._avatarPos.x, this._avatarPos.z);
         const st = this._isMovingAlongPath ? 'walking' : this.agentState;
-        const stHex = STATE_COLORS[st] || 0x00f0ff;
+        const targetStateHex = this._resolveAvatarColorHex(st);
+        const targetStateRgb = hexToRgbObj(targetStateHex);
+        const targetPersonaRgb = hexToRgbObj(this._personaColorHex);
+        const colorStep = Math.min(1, (this._lastDt2D || 0.016) * 7.5);
+
+        this._avatarRgb2D.r += (targetStateRgb.r - this._avatarRgb2D.r) * colorStep;
+        this._avatarRgb2D.g += (targetStateRgb.g - this._avatarRgb2D.g) * colorStep;
+        this._avatarRgb2D.b += (targetStateRgb.b - this._avatarRgb2D.b) * colorStep;
+        this._personaRgb2D.r += (targetPersonaRgb.r - this._personaRgb2D.r) * colorStep;
+        this._personaRgb2D.g += (targetPersonaRgb.g - this._personaRgb2D.g) * colorStep;
+        this._personaRgb2D.b += (targetPersonaRgb.b - this._personaRgb2D.b) * colorStep;
+
+        const stHex = rgbObjToHex(this._avatarRgb2D);
+        const personaHex = rgbObjToHex(this._personaRgb2D);
         const stCss = hexToCss(stHex);
         // Forward direction in XZ plane is (sin(yaw), cos(yaw))
         const facingAngle = Math.atan2(Math.cos(this._avatarYaw), Math.sin(this._avatarYaw));
@@ -1727,9 +1786,9 @@
           ctx.stroke();
         }
 
-        // Ground telemetry halo ring
-        ctx.strokeStyle = hexToRgba(stHex, 0.72);
-        ctx.lineWidth = 1.8;
+        // Ground telemetry halo ring (tinted by active persona color)
+        ctx.strokeStyle = hexToRgba(personaHex, 0.78);
+        ctx.lineWidth = 1.9;
         ctx.beginPath();
         ctx.arc(ap.x, ap.y, avatarR + 4 + Math.sin(t * 3) * 1.4, 0, Math.PI * 2);
         ctx.stroke();
@@ -2056,6 +2115,28 @@
       this._orbit.desiredRadius = 0.66;
     }
 
+    _resolveAvatarColorHex(state) {
+      const norm = String(state || this.agentState || 'idle').toLowerCase();
+      if (norm === 'idle') {
+        return this._personaColorHex;
+      }
+      return STATE_COLORS[norm] !== undefined ? STATE_COLORS[norm] : this._personaColorHex;
+    }
+
+    setPersonaColor(hexStr) {
+      const parsed = parseColorHex(hexStr, 0x00f0ff);
+      this._personaColorHex = parsed;
+
+      if (this.webglAvailable) {
+        if (this._personaColorTarget) {
+          this._personaColorTarget.setHex(parsed);
+        }
+        if (this._avatarColorTarget) {
+          this._avatarColorTarget.setHex(this._resolveAvatarColorHex(this.agentState));
+        }
+      }
+    }
+
     setAgentState(state) {
       const norm = String(state || 'idle').toLowerCase();
       this.agentState = norm;
@@ -2066,10 +2147,14 @@
 
       if (!this.webglAvailable) return;
 
-      const hex = STATE_COLORS[norm] || 0x00f0ff;
-      if (this._avatarAccentMat) this._avatarAccentMat.color.setHex(hex);
-      if (this._avatarGroundRing) this._avatarGroundRing.material.color.setHex(hex);
-      if (this._avatarLight) this._avatarLight.color.setHex(hex);
+      const hex = this._resolveAvatarColorHex(norm);
+      if (this._avatarColorTarget) {
+        this._avatarColorTarget.setHex(hex);
+      } else {
+        if (this._avatarAccentMat) this._avatarAccentMat.color.setHex(hex);
+        if (this._avatarGroundRing) this._avatarGroundRing.material.color.setHex(hex);
+        if (this._avatarLight) this._avatarLight.color.setHex(hex);
+      }
       if (norm !== 'inspecting' && this._inspectBeam) {
         this._inspectBeam.visible = false;
       }
@@ -2716,6 +2801,20 @@
       this._haloInner.rotation.z -= dt * haloSpeed * 1.4;
       this._haloInner.rotation.y += dt * haloSpeed * 0.6;
 
+      // Smoothly tint avatar hologram accent & persona halo colors
+      if (this._avatarColorCurrent && this._avatarColorTarget && this._personaColorCurrent && this._personaColorTarget) {
+        this._avatarColorTarget.setHex(this._resolveAvatarColorHex(st));
+        const colorStep = Math.min(1, dt * 7.5);
+        this._personaColorCurrent.lerp(this._personaColorTarget, colorStep);
+        this._avatarColorCurrent.lerp(this._avatarColorTarget, colorStep);
+
+        if (this._avatarAccentMat) this._avatarAccentMat.color.copy(this._avatarColorCurrent);
+        if (this._avatarGroundRing) this._avatarGroundRing.material.color.copy(this._avatarColorCurrent);
+        if (this._avatarLight) this._avatarLight.color.copy(this._avatarColorCurrent);
+        if (this._avatarWireMat) this._avatarWireMat.color.copy(this._personaColorCurrent);
+        if (this._haloOuter && this._haloOuter.material) this._haloOuter.material.color.copy(this._personaColorCurrent);
+      }
+
       const amp = this.mouthAmplitude;
       const talkingBoost = st === 'talking' ? Math.max(amp, 0.12) : amp;
       for (let i = 0; i < this._mouthBars.length; i++) {
@@ -2724,7 +2823,13 @@
         const dynamicWave = 0.65 + 0.35 * Math.sin(t * 24 + i * 1.3);
         const scaleY = 1 + talkingBoost * 3.8 * centerWeight * dynamicWave;
         bar.scale.y = scaleY;
-        bar.material.color.setHex(talkingBoost > 0.08 ? 0xf472b6 : (STATE_COLORS[st] || 0x00f0ff));
+        if (talkingBoost > 0.08) {
+          bar.material.color.setHex(0xf472b6);
+        } else if (this._avatarColorCurrent) {
+          bar.material.color.copy(this._avatarColorCurrent);
+        } else {
+          bar.material.color.setHex(this._resolveAvatarColorHex(st));
+        }
       }
 
       if (this._highlightRing.visible) {

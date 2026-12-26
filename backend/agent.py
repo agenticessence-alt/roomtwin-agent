@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from backend.config import AppConfig, ConfigStore, is_local_endpoint
+from backend.config import PERSONA_CATALOG, AppConfig, ConfigStore, is_local_endpoint
 from backend.memory import SessionMemory
 from backend.tools import RoomToolRegistry
 
@@ -81,6 +81,18 @@ def _models_url(base_url: str) -> str:
     return f"{clean}/models"
 
 
+def _build_provider_headers(cfg: AppConfig, *, include_content_type: bool = True) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if include_content_type:
+        headers["Content-Type"] = "application/json"
+    if cfg.api_key:
+        headers["Authorization"] = f"Bearer {cfg.api_key}"
+    if "openrouter.ai" in str(cfg.base_url or "").lower():
+        headers["HTTP-Referer"] = "http://127.0.0.1:8090"
+        headers["X-Title"] = "RoomTwin Agent"
+    return headers
+
+
 class AgentOrchestrator:
     """Runs embodied multi-turn agent loops across OpenAI-compatible, Agent Zero, Hermes, and Demo modes."""
 
@@ -108,6 +120,14 @@ class AgentOrchestrator:
             f"Virtual laptop pose: {scene.get('laptop_pose')}."
         )
 
+    def _effective_system_prompt(self, cfg: AppConfig) -> str:
+        persona = PERSONA_CATALOG.get(cfg.persona) or PERSONA_CATALOG["swarm"]
+        persona_section = (
+            f"\n\nActive Cyberdeck Persona: {persona['name']} — {persona['tagline']}.\n"
+            f"{persona['prompt_addon']}"
+        )
+        return cfg.system_prompt + persona_section + self._room_context_addendum()
+
     def _build_openai_messages(
         self,
         session_id: str,
@@ -115,7 +135,7 @@ class AgentOrchestrator:
         *,
         json_fallback: bool = False,
     ) -> list[dict[str, Any]]:
-        sys_prompt = cfg.system_prompt + self._room_context_addendum()
+        sys_prompt = self._effective_system_prompt(cfg)
         if json_fallback:
             sys_prompt += "\n\n" + self.tools.tool_descriptions_text() + JSON_FALLBACK_INSTRUCTION
 
@@ -487,9 +507,7 @@ class AgentOrchestrator:
             )
 
         endpoint = _chat_completions_url(cfg.base_url)
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if cfg.api_key:
-            headers["Authorization"] = f"Bearer {cfg.api_key}"
+        headers = _build_provider_headers(cfg)
 
         executed_tools: list[dict[str, Any]] = []
         json_fallback = False
@@ -570,13 +588,20 @@ class AgentOrchestrator:
 
                 # Case A: Native OpenAI tool_calls
                 if native_tool_calls:
+                    normalized_tool_calls: list[dict[str, Any]] = []
+                    for idx, tc in enumerate(native_tool_calls):
+                        tc_copy = dict(tc) if isinstance(tc, dict) else {}
+                        if not tc_copy.get("id"):
+                            tc_copy["id"] = f"call_{step}_{idx}"
+                        normalized_tool_calls.append(tc_copy)
+
                     self.memory.append_message(
                         session_id,
                         role="assistant",
                         content=content,
-                        tool_calls=native_tool_calls,
+                        tool_calls=normalized_tool_calls,
                     )
-                    for idx, tc in enumerate(native_tool_calls):
+                    for idx, tc in enumerate(normalized_tool_calls):
                         fn = tc.get("function") or {}
                         t_name = str(fn.get("name") or "").strip()
                         raw_args = fn.get("arguments", "{}")
@@ -703,7 +728,7 @@ class AgentOrchestrator:
                     "session_id": session_id,
                     "context_id": session_id,
                     "message": current_prompt,
-                    "system_prompt": cfg.system_prompt + self._room_context_addendum(),
+                    "system_prompt": self._effective_system_prompt(cfg),
                     "model": cfg.model_name,
                     "tools": self.tools.openai_tool_schemas(),
                     "tool_results": executed_tools,
@@ -837,7 +862,7 @@ class AgentOrchestrator:
                     "session_id": session_id,
                     "message": current_prompt,
                     "model": cfg.model_name,
-                    "system_prompt": cfg.system_prompt + self._room_context_addendum(),
+                    "system_prompt": self._effective_system_prompt(cfg),
                     "tools": self.tools.openai_tool_schemas(),
                 }
                 try:
@@ -941,7 +966,7 @@ class AgentOrchestrator:
                     "session_id": session_id,
                     "message": current_prompt,
                     "model": cfg.model_name,
-                    "system_prompt": cfg.system_prompt + self._room_context_addendum(),
+                    "system_prompt": self._effective_system_prompt(cfg),
                     "tools": self.tools.openai_tool_schemas(),
                 },
                 ensure_ascii=False,
@@ -1064,9 +1089,7 @@ class AgentOrchestrator:
                 "message": f"API key is required for remote endpoint '{cfg.base_url}'.",
             }
 
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        if cfg.api_key:
-            headers["Authorization"] = f"Bearer {cfg.api_key}"
+        headers = _build_provider_headers(cfg)
 
         async with httpx.AsyncClient(transport=self.transport, timeout=8.0) as client:
             if cfg.mode == "openai_compatible":
@@ -1164,3 +1187,108 @@ class AgentOrchestrator:
                     "code": "llm_unreachable",
                     "message": f"Cannot reach {cfg.base_url}: {exc}",
                 }
+
+    async def list_remote_models(self, override_config: Optional[AppConfig] = None) -> dict[str, Any]:
+        """Fetch available model IDs from GET {base_url}/models using server-side credentials."""
+        cfg = override_config or self.config_store.load()
+
+        if not cfg.base_url:
+            return {
+                "ok": False,
+                "code": "llm_unreachable",
+                "models": [],
+                "message": "Base URL is empty.",
+            }
+
+        if cfg.base_url.startswith("cli:"):
+            return {
+                "ok": False,
+                "code": "unsupported_mode",
+                "models": [],
+                "message": "CLI mode does not expose a remote /models endpoint.",
+            }
+
+        if cfg.mode == "openai_compatible" and not is_local_endpoint(cfg.base_url) and not cfg.api_key:
+            return {
+                "ok": False,
+                "code": "missing_api_key",
+                "models": [],
+                "message": f"API key is required to fetch models from '{cfg.base_url}'.",
+            }
+
+        models_endpoint = _models_url(cfg.base_url)
+        headers = _build_provider_headers(cfg, include_content_type=False)
+
+        async with httpx.AsyncClient(transport=self.transport, timeout=10.0) as client:
+            try:
+                resp = await client.get(models_endpoint, headers=headers)
+            except httpx.HTTPError as exc:
+                return {
+                    "ok": False,
+                    "code": "llm_unreachable",
+                    "models": [],
+                    "message": f"Cannot reach {models_endpoint}: {exc}",
+                }
+
+        if resp.status_code in (401, 403):
+            return {
+                "ok": False,
+                "code": "llm_unreachable",
+                "models": [],
+                "message": f"Authentication rejected (HTTP {resp.status_code}). Check your API key.",
+            }
+
+        if resp.status_code >= 400:
+            return {
+                "ok": False,
+                "code": "llm_unreachable",
+                "models": [],
+                "message": f"Endpoint returned HTTP {resp.status_code}: {(resp.text or '')[:200]}",
+            }
+
+        try:
+            payload = resp.json()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "code": "llm_unreachable",
+                "models": [],
+                "message": f"Invalid JSON from {models_endpoint}: {exc}",
+            }
+
+        raw_items: list[Any] = []
+        if isinstance(payload, dict):
+            if isinstance(payload.get("data"), list):
+                raw_items = payload["data"]
+            elif isinstance(payload.get("models"), list):
+                raw_items = payload["models"]
+        elif isinstance(payload, list):
+            raw_items = payload
+
+        is_gemini = "generativelanguage.googleapis.com" in cfg.base_url.lower()
+        seen: set[str] = set()
+        model_ids: list[str] = []
+        for item in raw_items:
+            if isinstance(item, str):
+                mid = item.strip()
+            elif isinstance(item, dict):
+                mid = str(item.get("id") or item.get("name") or "").strip()
+            else:
+                continue
+            if not mid:
+                continue
+            if is_gemini and mid.startswith("models/"):
+                mid = mid[len("models/") :]
+            if mid and mid not in seen:
+                seen.add(mid)
+                model_ids.append(mid)
+            if len(model_ids) >= 300:
+                break
+
+        return {
+            "ok": True,
+            "base_url": cfg.base_url,
+            "models": model_ids,
+            "count": len(model_ids),
+            "message": f"Fetched {len(model_ids)} models from {models_endpoint}.",
+        }

@@ -1670,5 +1670,329 @@ class TestRoomFileUpload(unittest.TestCase):
             self.assertEqual(r_empty["code"], "empty_file")
 
 
+class TestBYOKPresetsAndCyberdeckPersonas(unittest.IsolatedAsyncioTestCase):
+    """Tests for BYOK provider presets, Cyberdeck personas, OpenRouter/Gemini headers, and /api/config/models."""
+
+    def test_presets_endpoint_persona_and_provider_persistence_and_legacy_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_path = root / "config.json"
+            # Legacy config.json without provider_preset or persona must load cleanly with defaults
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "mode": "openai_compatible",
+                        "base_url": "http://127.0.0.1:11434/v1",
+                        "model_name": "llama3.2",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg_store = ConfigStore(cfg_path, env_path=root / ".env")
+            loaded = cfg_store.load()
+            self.assertEqual(loaded.provider_preset, "gemini")
+            self.assertEqual(loaded.persona, "swarm")
+
+            memory = SessionMemory(root / "data" / "sessions.db")
+            scanner = RoomScanner(root / "scans")
+            app = create_app(
+                base_dir=REPO_ROOT,
+                config_store=cfg_store,
+                memory=memory,
+                scanner=scanner,
+            )
+
+            with TestClient(app) as client:
+                # 1. GET /api/presets exposes all 6 providers and all 4 Cyberdeck personas
+                r_presets = client.get("/api/presets")
+                self.assertEqual(r_presets.status_code, 200)
+                body = r_presets.json()
+                self.assertTrue(body["ok"])
+                providers = body["providers"]
+                personas = body["personas"]
+
+                self.assertEqual(
+                    set(providers.keys()),
+                    {"gemini", "openrouter", "groq", "openai", "ollama", "custom"},
+                )
+                self.assertEqual(
+                    providers["gemini"]["base_url"],
+                    "https://generativelanguage.googleapis.com/v1beta/openai",
+                )
+                self.assertEqual(providers["gemini"]["default_model"], "gemini-2.5-flash")
+                self.assertTrue(providers["gemini"]["requires_key"])
+                self.assertEqual(providers["openrouter"]["base_url"], "https://openrouter.ai/api/v1")
+                self.assertEqual(providers["groq"]["base_url"], "https://api.groq.com/openai/v1")
+                self.assertEqual(providers["openai"]["base_url"], "https://api.openai.com/v1")
+                self.assertFalse(providers["ollama"]["requires_key"])
+
+                self.assertEqual(set(personas.keys()), {"swarm", "ada", "turing", "knuth"})
+                self.assertEqual(personas["swarm"]["color"], "#00f0ff")
+                self.assertEqual(personas["ada"]["color"], "#c084fc")
+                self.assertEqual(personas["turing"]["color"], "#10b981")
+                self.assertEqual(personas["knuth"]["color"], "#ffb020")
+                for pid in ("swarm", "ada", "turing", "knuth"):
+                    self.assertTrue(personas[pid]["name"])
+                    self.assertTrue(personas[pid]["short"])
+                    self.assertTrue(personas[pid]["tagline"])
+                    self.assertTrue(personas[pid]["prompt_addon"])
+
+                # 2. Switch across all 4 personas and provider presets, verify /api/config + /api/health
+                for persona_id, preset_id in (
+                    ("ada", "gemini"),
+                    ("turing", "openrouter"),
+                    ("knuth", "groq"),
+                    ("swarm", "ollama"),
+                ):
+                    r_upd = client.post(
+                        "/api/config",
+                        json={"persona": persona_id, "provider_preset": preset_id},
+                    )
+                    self.assertEqual(r_upd.status_code, 200)
+                    upd_json = r_upd.json()
+                    self.assertEqual(upd_json["persona"], persona_id)
+                    self.assertEqual(upd_json["provider_preset"], preset_id)
+
+                    r_cfg = client.get("/api/config").json()
+                    self.assertEqual(r_cfg["persona"], persona_id)
+                    self.assertEqual(r_cfg["provider_preset"], preset_id)
+
+                    r_health = client.get("/api/health").json()
+                    self.assertEqual(r_health["persona"], persona_id)
+                    self.assertEqual(r_health["provider_preset"], preset_id)
+
+            gc.collect()
+
+    async def test_persona_prompt_injection_openrouter_headers_and_gemini_compat(self) -> None:
+        captured: list[dict[str, Any]] = []
+
+        def mock_llm(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured.append(
+                {
+                    "url": str(request.url),
+                    "headers": {k.lower(): v for k, v in request.headers.items()},
+                    "body": body,
+                }
+            )
+            # On Gemini first call, return a tool call without an explicit id to verify normalization
+            if "generativelanguage.googleapis.com" in str(request.url) and len(captured) == 2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "type": "function",
+                                            "function": {
+                                                "name": "list_room_objects",
+                                                "arguments": "{}",
+                                            },
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"role": "assistant", "content": "Acknowledged."}}]},
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_store = ConfigStore(root / "config.json", env_path=root / ".env")
+            memory = SessionMemory(root / "data" / "sessions.db")
+            scanner = RoomScanner(root / "scans")
+            scanner.generate_sample_room("sample_studio")
+            transport = httpx.MockTransport(mock_llm)
+            tools = RoomToolRegistry(scanner, config_store=cfg_store, transport=transport)
+            agent = AgentOrchestrator(cfg_store, memory, tools, transport=transport)
+
+            # 1. OpenRouter + Ada Lovelace persona
+            cfg_store.update(
+                {
+                    "mode": "openai_compatible",
+                    "provider_preset": "openrouter",
+                    "persona": "ada",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "model_name": "google/gemini-2.5-flash",
+                    "api_key": "sk-or-test-12345",
+                    "demo_mode": False,
+                }
+            )
+            res_or = await agent.run_turn("or-ada", "Describe the layout")
+            self.assertTrue(res_or["ok"])
+            self.assertEqual(len(captured), 1)
+            req1 = captured[0]
+            self.assertEqual(req1["url"], "https://openrouter.ai/api/v1/chat/completions")
+            self.assertEqual(req1["headers"]["authorization"], "Bearer sk-or-test-12345")
+            self.assertEqual(req1["headers"]["http-referer"], "http://127.0.0.1:8090")
+            self.assertEqual(req1["headers"]["x-title"], "RoomTwin Agent")
+            sys_msg_1 = req1["body"]["messages"][0]["content"]
+            self.assertIn("Ada Lovelace", sys_msg_1)
+            self.assertIn("Creative spatial architect", sys_msg_1)
+
+            # 2. Google Gemini OpenAI-compat + Alan Turing persona (with tool call round-trip)
+            cfg_store.update(
+                {
+                    "mode": "openai_compatible",
+                    "provider_preset": "gemini",
+                    "persona": "turing",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "model_name": "gemini-2.5-flash",
+                    "api_key": "AIza-test-gemini-9999",
+                    "demo_mode": False,
+                }
+            )
+            res_gem = await agent.run_turn("gem-turing", "Audit the room inventory")
+            self.assertTrue(res_gem["ok"])
+            self.assertEqual(len(captured), 3)
+            req2 = captured[1]
+            self.assertEqual(
+                req2["url"],
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            )
+            self.assertEqual(req2["headers"]["authorization"], "Bearer AIza-test-gemini-9999")
+            self.assertNotIn("http-referer", req2["headers"])
+            self.assertIn("tools", req2["body"])
+            self.assertEqual(req2["body"]["tool_choice"], "auto")
+            sys_msg_2 = req2["body"]["messages"][0]["content"]
+            self.assertIn("Alan Turing", sys_msg_2)
+            self.assertIn("Systems & security analyst", sys_msg_2)
+            self.assertNotIn("Ada Lovelace", sys_msg_2)
+            # Second Gemini request must pair assistant tool_call id with tool message tool_call_id
+            req3_msgs = captured[2]["body"]["messages"]
+            asst_tc = next(m for m in req3_msgs if m["role"] == "assistant" and m.get("tool_calls"))
+            tool_msg = next(m for m in req3_msgs if m["role"] == "tool")
+            self.assertEqual(asst_tc["tool_calls"][0]["id"], tool_msg["tool_call_id"])
+
+    def test_post_config_models_stored_key_overrides_and_headers(self) -> None:
+        seen_requests: list[dict[str, Any]] = []
+
+        def models_transport(request: httpx.Request) -> httpx.Response:
+            seen_requests.append(
+                {
+                    "url": str(request.url),
+                    "headers": {k.lower(): v for k, v in request.headers.items()},
+                }
+            )
+            if "generativelanguage.googleapis.com" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "data": [
+                            {"id": "models/gemini-2.5-flash"},
+                            {"id": "models/gemini-2.5-pro"},
+                        ],
+                    },
+                )
+            if "openrouter.ai" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"id": "google/gemini-2.5-flash"},
+                            {"id": "anthropic/claude-3.5-sonnet"},
+                        ]
+                    },
+                )
+            return httpx.Response(404, text="not found")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_store = ConfigStore(root / "config.json", env_path=root / ".env")
+            memory = SessionMemory(root / "data" / "sessions.db")
+            scanner = RoomScanner(root / "scans")
+            app = create_app(
+                base_dir=REPO_ROOT,
+                config_store=cfg_store,
+                memory=memory,
+                scanner=scanner,
+                transport=httpx.MockTransport(models_transport),
+            )
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ROOMTWIN_API_KEY", None)
+                os.environ.pop("OPENAI_API_KEY", None)
+
+                with TestClient(app) as client:
+                    # 1. Remote endpoint without any stored or override key fails cleanly
+                    r_missing = client.post(
+                        "/api/config/models",
+                        json={
+                            "mode": "openai_compatible",
+                            "base_url": "https://openrouter.ai/api/v1",
+                            "api_key": "",
+                        },
+                    )
+                    self.assertEqual(r_missing.status_code, 200)
+                    self.assertFalse(r_missing.json()["ok"])
+                    self.assertEqual(r_missing.json()["code"], "missing_api_key")
+
+                    # 2. Save a Gemini key on server, then call POST /api/config/models with blank api_key
+                    stored_secret = "AIza-stored-secret-5544"
+                    client.post(
+                        "/api/config",
+                        json={
+                            "provider_preset": "gemini",
+                            "mode": "openai_compatible",
+                            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                            "api_key": stored_secret,
+                        },
+                    )
+                    r_gem_models = client.post("/api/config/models", json={"api_key": ""})
+                    self.assertEqual(r_gem_models.status_code, 200)
+                    gem_body = r_gem_models.json()
+                    self.assertTrue(gem_body["ok"])
+                    self.assertEqual(gem_body["models"], ["gemini-2.5-flash", "gemini-2.5-pro"])
+                    self.assertNotIn(stored_secret, r_gem_models.text)
+                    self.assertEqual(
+                        seen_requests[-1]["url"],
+                        "https://generativelanguage.googleapis.com/v1beta/openai/models",
+                    )
+                    self.assertEqual(
+                        seen_requests[-1]["headers"]["authorization"],
+                        f"Bearer {stored_secret}",
+                    )
+
+                    # 3. Unsaved form override for OpenRouter sends OpenRouter headers and override key
+                    override_secret = "sk-or-override-8877"
+                    r_or_models = client.post(
+                        "/api/config/models",
+                        json={
+                            "mode": "openai_compatible",
+                            "base_url": "https://openrouter.ai/api/v1",
+                            "api_key": override_secret,
+                        },
+                    )
+                    self.assertEqual(r_or_models.status_code, 200)
+                    or_body = r_or_models.json()
+                    self.assertTrue(or_body["ok"])
+                    self.assertEqual(
+                        or_body["models"],
+                        ["google/gemini-2.5-flash", "anthropic/claude-3.5-sonnet"],
+                    )
+                    self.assertNotIn(override_secret, r_or_models.text)
+                    self.assertEqual(seen_requests[-1]["url"], "https://openrouter.ai/api/v1/models")
+                    self.assertEqual(
+                        seen_requests[-1]["headers"]["authorization"],
+                        f"Bearer {override_secret}",
+                    )
+                    self.assertEqual(
+                        seen_requests[-1]["headers"]["http-referer"],
+                        "http://127.0.0.1:8090",
+                    )
+                    self.assertEqual(seen_requests[-1]["headers"]["x-title"], "RoomTwin Agent")
+
+            gc.collect()
+
+
 if __name__ == "__main__":
     unittest.main()

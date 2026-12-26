@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.agent import AgentOrchestrator
-from backend.config import AppConfig, ConfigStore
+from backend.config import PERSONA_CATALOG, PROVIDER_PRESETS, AppConfig, ConfigStore
 from backend.memory import SessionMemory
 from backend.scanner import RoomScanner
 from backend.tools import RoomToolRegistry
@@ -135,7 +135,38 @@ def create_app(
             "service": "roomtwin-agent",
             "active_scan_id": room_scanner.get_active_scan_id(),
             "demo_mode": cfg.demo_mode,
+            "persona": cfg.persona,
+            "provider_preset": cfg.provider_preset,
         }
+
+    @app.get("/api/presets")
+    async def api_presets() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "providers": PROVIDER_PRESETS,
+            "personas": PERSONA_CATALOG,
+        }
+
+    def _merge_config_override(current: AppConfig, patch: Optional[dict[str, Any]]) -> AppConfig:
+        if not isinstance(patch, dict) or not patch:
+            return current
+        merged = current.model_dump()
+        clear_key = bool(patch.get("clear_api_key", False))
+        allowed = set(AppConfig.model_fields.keys())
+        for k, v in patch.items():
+            if k == "clear_api_key" or k not in allowed:
+                continue
+            if k == "api_key":
+                if clear_key:
+                    merged["api_key"] = ""
+                elif v is not None and str(v).strip():
+                    merged["api_key"] = str(v).strip()
+                continue
+            if v is not None:
+                merged[k] = v
+        if clear_key:
+            merged["api_key"] = ""
+        return AppConfig.model_validate(merged)
 
     @app.get("/api/config")
     async def api_get_config() -> dict[str, Any]:
@@ -150,29 +181,13 @@ def create_app(
 
     @app.post("/api/config/test")
     async def api_test_config(patch: Optional[dict[str, Any]] = Body(default=None)) -> dict[str, Any]:
-        current = cfg_store.load()
-        if isinstance(patch, dict) and patch:
-            merged = current.model_dump()
-            clear_key = bool(patch.get("clear_api_key", False))
-            allowed = set(AppConfig.model_fields.keys())
-            for k, v in patch.items():
-                if k == "clear_api_key" or k not in allowed:
-                    continue
-                if k == "api_key":
-                    if clear_key:
-                        merged["api_key"] = ""
-                    elif v is not None and str(v).strip():
-                        merged["api_key"] = str(v).strip()
-                    continue
-                if v is not None:
-                    merged[k] = v
-            if clear_key:
-                merged["api_key"] = ""
-            override_cfg = AppConfig.model_validate(merged)
-        else:
-            override_cfg = current
-
+        override_cfg = _merge_config_override(cfg_store.load(), patch)
         return await agent.test_connection(override_config=override_cfg)
+
+    @app.post("/api/config/models")
+    async def api_config_models(patch: Optional[dict[str, Any]] = Body(default=None)) -> dict[str, Any]:
+        override_cfg = _merge_config_override(cfg_store.load(), patch)
+        return await agent.list_remote_models(override_config=override_cfg)
 
     # ---- Scanner & 3D Scene Endpoints ----
 

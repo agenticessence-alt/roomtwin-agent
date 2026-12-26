@@ -6,6 +6,114 @@
   const VOICE_PREF_KEY = 'roomtwin_tts_voice';
   const VOICE_ENABLED_KEY = 'roomtwin_tts_enabled';
 
+  const DEFAULT_PROVIDERS = {
+    gemini: {
+      id: 'gemini',
+      label: 'Google Gemini',
+      mode: 'openai_compatible',
+      base_url: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      default_model: 'gemini-2.5-flash',
+      models: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+      requires_key: true,
+      key_hint: 'Paste your Google AI Studio Gemini API key'
+    },
+    openrouter: {
+      id: 'openrouter',
+      label: 'OpenRouter',
+      mode: 'openai_compatible',
+      base_url: 'https://openrouter.ai/api/v1',
+      default_model: 'google/gemini-2.5-flash',
+      models: [
+        'google/gemini-2.5-flash',
+        'anthropic/claude-3.5-sonnet',
+        'openai/gpt-4o-mini',
+        'meta-llama/llama-3.3-70b-instruct:free'
+      ],
+      requires_key: true,
+      key_hint: 'Paste your OpenRouter API key (sk-or-...)'
+    },
+    groq: {
+      id: 'groq',
+      label: 'Groq',
+      mode: 'openai_compatible',
+      base_url: 'https://api.groq.com/openai/v1',
+      default_model: 'llama-3.3-70b-versatile',
+      models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
+      requires_key: true,
+      key_hint: 'Paste your Groq API key (gsk_...)'
+    },
+    openai: {
+      id: 'openai',
+      label: 'OpenAI',
+      mode: 'openai_compatible',
+      base_url: 'https://api.openai.com/v1',
+      default_model: 'gpt-4o-mini',
+      models: ['gpt-4o-mini', 'gpt-4o', 'o4-mini'],
+      requires_key: true,
+      key_hint: 'Paste your OpenAI API key (sk-...)'
+    },
+    ollama: {
+      id: 'ollama',
+      label: 'Ollama (Local)',
+      mode: 'openai_compatible',
+      base_url: 'http://127.0.0.1:11434/v1',
+      default_model: 'llama3.2',
+      models: ['llama3.2', 'qwen2.5:7b', 'huihui_ai/qwen3.5-abliterated:4B'],
+      requires_key: false,
+      key_hint: 'No key needed for local Ollama'
+    },
+    custom: {
+      id: 'custom',
+      label: 'Custom / Proxy',
+      mode: 'openai_compatible',
+      base_url: 'http://127.0.0.1:11434/v1',
+      default_model: 'llama3.2',
+      models: [],
+      requires_key: false,
+      key_hint: 'Any OpenAI-compatible URL, Agent Zero, or Hermes'
+    }
+  };
+
+  const DEFAULT_PERSONAS = {
+    swarm: {
+      id: 'swarm',
+      name: 'RoomTwin Swarm',
+      short: 'Swarm',
+      color: '#00f0ff',
+      tagline: 'Unified spatial coordinator'
+    },
+    ada: {
+      id: 'ada',
+      name: 'Ada Lovelace',
+      short: 'Ada',
+      color: '#c084fc',
+      tagline: 'Creative spatial architect'
+    },
+    turing: {
+      id: 'turing',
+      name: 'Alan Turing',
+      short: 'Turing',
+      color: '#10b981',
+      tagline: 'Systems & security analyst'
+    },
+    knuth: {
+      id: 'knuth',
+      name: 'Donald Knuth',
+      short: 'Knuth',
+      color: '#ffb020',
+      tagline: 'Master engineer & builder'
+    }
+  };
+
+  function cloneCatalog(obj) {
+    const out = {};
+    Object.keys(obj || {}).forEach((k) => {
+      const item = obj[k];
+      out[k] = Object.assign({}, item, Array.isArray(item.models) ? { models: item.models.slice() } : {});
+    });
+    return out;
+  }
+
   function createSessionId() {
     if (global.crypto && typeof global.crypto.randomUUID === 'function') {
       return 'rt-' + global.crypto.randomUUID().slice(0, 12);
@@ -37,6 +145,13 @@
       localStorage.setItem(SESSION_KEY, this.sessionId);
 
       this.config = null;
+      this.presets = {
+        providers: cloneCatalog(DEFAULT_PROVIDERS),
+        personas: cloneCatalog(DEFAULT_PERSONAS)
+      };
+      this.activePersona = 'swarm';
+      this.selectedProviderPreset = 'gemini';
+      this._fetchedModelsByProvider = {};
       this.scannerStatus = null;
       this.currentScene = null;
       this.scans = [];
@@ -137,6 +252,8 @@
         subtitleRole: $('subtitle-role'),
         subtitleText: $('subtitle-text'),
         btnStopTts: $('btn-stop-tts'),
+        personaSwitcher: $('persona-switcher'),
+        personaTagline: $('persona-tagline'),
 
         promptForm: $('prompt-form'),
         btnPtt: $('btn-ptt'),
@@ -150,12 +267,20 @@
         settingsDrawer: $('settings-drawer'),
         btnCloseSettings: $('btn-close-settings'),
         settingsForm: $('settings-form'),
+        providerPresetGrid: $('provider-preset-grid'),
+        cfgPresetBadge: $('cfg-preset-badge'),
         cfgMode: $('cfg-mode'),
         cfgBaseUrl: $('cfg-base-url'),
         cfgApiKey: $('cfg-api-key'),
         cfgApiKeyStatus: $('cfg-api-key-status'),
+        cfgApiKeyHint: $('cfg-api-key-hint'),
         btnClearKey: $('btn-clear-key'),
         cfgModelName: $('cfg-model-name'),
+        cfgModelSuggestions: $('cfg-model-suggestions'),
+        cfgModelHint: $('cfg-model-hint'),
+        btnFetchModels: $('btn-fetch-models'),
+        cfgAdvancedDetails: $('cfg-advanced-details'),
+        cfgAdvancedPreview: $('cfg-advanced-preview'),
         cfgMaxSteps: $('cfg-max-steps'),
         cfgSystemPrompt: $('cfg-system-prompt'),
         cfgAutoZoom: $('cfg-auto-zoom'),
@@ -400,6 +525,55 @@
         }
       });
 
+      // Cyberdeck Persona Switcher
+      if (this.el.personaSwitcher) {
+        this.el.personaSwitcher.querySelectorAll('.persona-pill').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const personaId = btn.getAttribute('data-persona');
+            if (personaId) this._selectPersona(personaId);
+          });
+        });
+      }
+
+      // 1-Tap BYOK Provider Presets & Fetch Models
+      if (this.el.providerPresetGrid) {
+        this.el.providerPresetGrid.querySelectorAll('.provider-preset-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const presetId = btn.getAttribute('data-provider');
+            if (presetId) this._selectProviderPreset(presetId, { applyFields: true });
+          });
+        });
+      }
+
+      if (this.el.btnFetchModels) {
+        this.el.btnFetchModels.addEventListener('click', () => this._fetchRemoteModels());
+      }
+
+      if (this.el.cfgMode) {
+        this.el.cfgMode.addEventListener('change', () => {
+          if (this.el.cfgMode.value !== 'openai_compatible') {
+            this._selectProviderPreset('custom', { applyFields: false });
+          }
+          this._updateAdvancedPreview();
+        });
+      }
+
+      if (this.el.cfgBaseUrl) {
+        this.el.cfgBaseUrl.addEventListener('input', () => {
+          this._updateAdvancedPreview();
+        });
+        this.el.cfgBaseUrl.addEventListener('change', () => {
+          const matched = this._matchProviderPresetByUrl(this.el.cfgBaseUrl.value.trim());
+          const nextPreset = (this.el.cfgMode && this.el.cfgMode.value !== 'openai_compatible')
+            ? 'custom'
+            : (matched || 'custom');
+          if (nextPreset !== this.selectedProviderPreset) {
+            this._selectProviderPreset(nextPreset, { applyFields: false });
+          }
+          this._updateAdvancedPreview();
+        });
+      }
+
       // Settings Drawer
       this.el.btnOpenSettings.addEventListener('click', () => this._openSettings());
       this.el.btnCloseSettings.addEventListener('click', () => this._closeSettings());
@@ -425,8 +599,11 @@
 
     async _boot() {
       this._connectWebSocket();
+      this._applyPersonaUI(this.activePersona);
+      this._selectProviderPreset(this.selectedProviderPreset, { applyFields: false });
 
       await Promise.all([
+        this._fetchPresets(),
         this._fetchHealth(),
         this._fetchScannerStatus(false),
         this._fetchConfig(),
@@ -452,6 +629,329 @@
         data = { ok: false, error: 'HTTP ' + resp.status };
       }
       return { status: resp.status, ok: resp.ok, data: data };
+    }
+
+    async _fetchPresets() {
+      try {
+        const res = await this._api('/api/presets', { method: 'GET' });
+        const d = res.data;
+        if (!res.ok || !d || typeof d !== 'object') return;
+
+        if (d.providers) {
+          const mergedProviders = cloneCatalog(DEFAULT_PROVIDERS);
+          if (Array.isArray(d.providers)) {
+            d.providers.forEach((item) => {
+              if (item && item.id) mergedProviders[item.id] = Object.assign({}, mergedProviders[item.id] || {}, item);
+            });
+          } else if (typeof d.providers === 'object') {
+            Object.keys(d.providers).forEach((id) => {
+              const item = d.providers[id];
+              if (item && typeof item === 'object') {
+                mergedProviders[id] = Object.assign({ id: id }, mergedProviders[id] || {}, item);
+              }
+            });
+          }
+          this.presets.providers = mergedProviders;
+        }
+
+        if (d.personas) {
+          const mergedPersonas = cloneCatalog(DEFAULT_PERSONAS);
+          if (Array.isArray(d.personas)) {
+            d.personas.forEach((item) => {
+              if (item && item.id) mergedPersonas[item.id] = Object.assign({}, mergedPersonas[item.id] || {}, item);
+            });
+          } else if (typeof d.personas === 'object') {
+            Object.keys(d.personas).forEach((id) => {
+              const item = d.personas[id];
+              if (item && typeof item === 'object') {
+                mergedPersonas[id] = Object.assign({ id: id }, mergedPersonas[id] || {}, item);
+              }
+            });
+          }
+          this.presets.personas = mergedPersonas;
+        }
+
+        this._applyPersonaUI(this.activePersona);
+        this._selectProviderPreset(this.selectedProviderPreset, { applyFields: false });
+      } catch (_e) {}
+    }
+
+    _getPersonaMeta(personaId) {
+      const id = String(personaId || this.activePersona || 'swarm').toLowerCase();
+      return (
+        (this.presets && this.presets.personas && this.presets.personas[id]) ||
+        DEFAULT_PERSONAS[id] ||
+        DEFAULT_PERSONAS.swarm
+      );
+    }
+
+    _getPersonaSpeakerLabel(personaId) {
+      const meta = this._getPersonaMeta(personaId);
+      return String(meta.name || 'RoomTwin Swarm').toUpperCase();
+    }
+
+    _applyPersonaUI(personaId) {
+      const meta = this._getPersonaMeta(personaId);
+      const id = String(meta.id || personaId || 'swarm').toLowerCase();
+      this.activePersona = id;
+
+      if (this.el.personaSwitcher) {
+        this.el.personaSwitcher.querySelectorAll('.persona-pill').forEach((btn) => {
+          const isMatch = btn.getAttribute('data-persona') === id;
+          btn.classList.toggle('active', isMatch);
+          btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+        });
+      }
+
+      if (this.el.personaTagline) {
+        this.el.personaTagline.textContent = meta.tagline || meta.name || '';
+      }
+
+      const color = meta.color || '#00f0ff';
+      if (document.documentElement && document.documentElement.style) {
+        document.documentElement.style.setProperty('--persona-accent', color);
+      }
+
+      if (this.el.subtitleRole) {
+        const curRole = String(this.el.subtitleRole.textContent || '').trim().toUpperCase();
+        if (curRole !== 'YOU' && curRole !== 'YOU (VOICE)' && curRole !== 'MIC LIVE') {
+          this.el.subtitleRole.textContent = this._getPersonaSpeakerLabel(id);
+        }
+      }
+
+      if (this.scene && typeof this.scene.setPersonaColor === 'function') {
+        this.scene.setPersonaColor(color);
+      }
+    }
+
+    async _selectPersona(personaId) {
+      const meta = this._getPersonaMeta(personaId);
+      const id = String(meta.id || personaId || 'swarm').toLowerCase();
+      this._applyPersonaUI(id);
+      if (this.el.subtitleRole) {
+        this.el.subtitleRole.textContent = this._getPersonaSpeakerLabel(id);
+      }
+      this.toast('Active Agent: ' + meta.name, 'ok');
+
+      try {
+        const res = await this._api('/api/config', {
+          method: 'POST',
+          body: JSON.stringify({ persona: id })
+        });
+        if (res.ok && res.data) {
+          this.config = Object.assign({}, this.config || {}, res.data.config || res.data, { persona: id });
+        }
+      } catch (_e) {
+        this.toast('Could not persist persona selection.', 'amber');
+      }
+    }
+
+    _getProviderPreset(presetId) {
+      const id = String(presetId || 'gemini').toLowerCase();
+      return (
+        (this.presets && this.presets.providers && this.presets.providers[id]) ||
+        DEFAULT_PROVIDERS[id] ||
+        DEFAULT_PROVIDERS.custom
+      );
+    }
+
+    _matchProviderPresetByUrl(baseUrl) {
+      const url = String(baseUrl || '').toLowerCase().trim();
+      if (!url) return '';
+      if (url.includes('generativelanguage.googleapis.com')) return 'gemini';
+      if (url.includes('openrouter.ai')) return 'openrouter';
+      if (url.includes('api.groq.com')) return 'groq';
+      if (url.includes('api.openai.com')) return 'openai';
+      if (url.includes('127.0.0.1:11434') || url.includes('localhost:11434')) return 'ollama';
+      return '';
+    }
+
+    _inferProviderPresetFromConfig(cfg) {
+      if (!cfg) return 'gemini';
+      if (cfg.mode && cfg.mode !== 'openai_compatible') {
+        return 'custom';
+      }
+      const urlMatch = this._matchProviderPresetByUrl(cfg.base_url);
+      const declared = String(cfg.provider_preset || '').toLowerCase().trim();
+      if (urlMatch) {
+        if (declared === 'custom') return 'custom';
+        return urlMatch;
+      }
+      if (declared && (this.presets.providers[declared] || DEFAULT_PROVIDERS[declared])) {
+        return declared;
+      }
+      return 'custom';
+    }
+
+    _selectProviderPreset(presetId, options) {
+      const opts = options || {};
+      const preset = this._getProviderPreset(presetId);
+      const id = String(preset.id || presetId || 'custom').toLowerCase();
+      this.selectedProviderPreset = id;
+
+      if (this.el.providerPresetGrid) {
+        this.el.providerPresetGrid.querySelectorAll('.provider-preset-btn').forEach((btn) => {
+          const isMatch = btn.getAttribute('data-provider') === id;
+          btn.classList.toggle('active', isMatch);
+          btn.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+        });
+      }
+
+      if (this.el.cfgPresetBadge) {
+        this.el.cfgPresetBadge.textContent = preset.label || id;
+      }
+
+      const keyHint = preset.key_hint || 'Enter your provider API key';
+      if (this.el.cfgApiKey) {
+        this.el.cfgApiKey.placeholder = keyHint;
+      }
+      if (this.el.cfgApiKeyHint) {
+        const suffix = preset.requires_key === false
+          ? ' • Optional for local/custom endpoints.'
+          : ' • Stored server-side only; leave blank to keep existing key.';
+        this.el.cfgApiKeyHint.textContent = keyHint + suffix;
+      }
+
+      if (opts.applyFields) {
+        if (this.el.cfgMode) {
+          this.el.cfgMode.value = preset.mode || 'openai_compatible';
+        }
+        if (this.el.cfgBaseUrl) {
+          if (id === 'custom') {
+            if (!this.el.cfgBaseUrl.value.trim()) {
+              this.el.cfgBaseUrl.value = preset.base_url || '';
+            }
+          } else if (preset.base_url) {
+            this.el.cfgBaseUrl.value = preset.base_url;
+          }
+        }
+        if (this.el.cfgModelName) {
+          this.el.cfgModelName.placeholder = preset.default_model || 'model-name';
+          if (preset.default_model) {
+            this.el.cfgModelName.value = preset.default_model;
+          }
+        }
+        if (this.el.cfgAdvancedDetails) {
+          if (id === 'custom' || (preset.mode && preset.mode !== 'openai_compatible')) {
+            this.el.cfgAdvancedDetails.open = true;
+          }
+        }
+        if (this.el.cfgTestResult) {
+          this.el.cfgTestResult.classList.add('hidden');
+        }
+        if (preset.requires_key && this.el.cfgApiKey && !(this.config && this.config.api_key_set)) {
+          this.el.cfgApiKey.focus();
+        }
+      } else if (this.el.cfgModelName && preset.default_model) {
+        this.el.cfgModelName.placeholder = preset.default_model;
+      }
+
+      const fetched = this._fetchedModelsByProvider[id] || [];
+      const combinedModels = this._mergeModelLists(preset.models || [], fetched);
+      this._populateModelSuggestions(
+        combinedModels,
+        fetched.length > 0
+          ? (combinedModels.length + ' models available')
+          : (combinedModels.length > 0 ? (combinedModels.length + ' popular models') : 'Enter any model ID or click Fetch Models')
+      );
+      this._updateAdvancedPreview();
+    }
+
+    _mergeModelLists(primary, secondary) {
+      const seen = new Set();
+      const merged = [];
+      [primary || [], secondary || []].forEach((arr) => {
+        arr.forEach((m) => {
+          const val = typeof m === 'string' ? m.trim() : (m && (m.id || m.name) ? String(m.id || m.name).trim() : '');
+          if (val && !seen.has(val)) {
+            seen.add(val);
+            merged.push(val);
+          }
+        });
+      });
+      return merged;
+    }
+
+    _populateModelSuggestions(models, hintText) {
+      if (this.el.cfgModelSuggestions) {
+        this.el.cfgModelSuggestions.innerHTML = '';
+        (models || []).forEach((modelId) => {
+          const opt = document.createElement('option');
+          opt.value = modelId;
+          this.el.cfgModelSuggestions.appendChild(opt);
+        });
+      }
+      if (this.el.cfgModelHint && hintText !== undefined) {
+        this.el.cfgModelHint.textContent = hintText;
+      }
+    }
+
+    _updateAdvancedPreview() {
+      if (!this.el.cfgAdvancedPreview) return;
+      const mode = (this.el.cfgMode && this.el.cfgMode.value) || 'openai_compatible';
+      const url = (this.el.cfgBaseUrl && this.el.cfgBaseUrl.value.trim()) || '';
+      if (!url) {
+        this.el.cfgAdvancedPreview.textContent = mode;
+        return;
+      }
+      const shortUrl = url.replace(/^https?:\/\//i, '');
+      this.el.cfgAdvancedPreview.textContent = mode === 'openai_compatible' ? shortUrl : (mode + ' • ' + shortUrl);
+    }
+
+    async _fetchRemoteModels() {
+      if (!this.el.btnFetchModels) return;
+      const btn = this.el.btnFetchModels;
+      const prevLabel = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Fetching...';
+      if (this.el.cfgModelHint) {
+        this.el.cfgModelHint.textContent = 'Querying provider models...';
+      }
+
+      try {
+        const payload = {
+          mode: this.el.cfgMode.value,
+          base_url: this.el.cfgBaseUrl.value.trim(),
+          provider_preset: this.selectedProviderPreset
+        };
+        const enteredKey = this.el.cfgApiKey.value.trim();
+        if (enteredKey) {
+          payload.api_key = enteredKey;
+        }
+
+        const res = await this._api('/api/config/models', {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        });
+        const d = res.data || {};
+        const rawList = Array.isArray(d.models) ? d.models : (Array.isArray(d.data) ? d.data : []);
+        const fetchedIds = this._mergeModelLists(rawList, []);
+
+        if (res.ok && d.ok !== false && fetchedIds.length > 0) {
+          const preset = this._getProviderPreset(this.selectedProviderPreset);
+          this._fetchedModelsByProvider[this.selectedProviderPreset] = fetchedIds;
+          const combined = this._mergeModelLists(fetchedIds, preset.models || []);
+          this._populateModelSuggestions(combined, 'Fetched ' + fetchedIds.length + ' live models');
+          if (!this.el.cfgModelName.value.trim()) {
+            this.el.cfgModelName.value = fetchedIds[0];
+          }
+          this.toast('Loaded ' + fetchedIds.length + ' models from ' + (preset.label || 'provider') + '.', 'ok');
+        } else {
+          const errMsg = d.message || d.detail || d.error || 'No models returned by provider.';
+          if (this.el.cfgModelHint) {
+            this.el.cfgModelHint.textContent = errMsg;
+          }
+          this.toast('Fetch Models: ' + errMsg, 'amber');
+        }
+      } catch (err) {
+        if (this.el.cfgModelHint) {
+          this.el.cfgModelHint.textContent = 'Fetch failed: ' + err.message;
+        }
+        this.toast('Fetch Models error: ' + err.message, 'danger');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = prevLabel;
+      }
     }
 
     async _fetchHealth() {
@@ -558,6 +1058,17 @@
       this.el.cfgSystemPrompt.value = cfg.system_prompt || '';
       this.el.cfgAutoZoom.checked = cfg.auto_zoom_laptop !== false;
       this.el.cfgDemoMode.checked = Boolean(cfg.demo_mode);
+
+      const inferredPreset = this._inferProviderPresetFromConfig(cfg);
+      this._selectProviderPreset(inferredPreset, { applyFields: false });
+      if (this.el.cfgAdvancedDetails && (cfg.mode && cfg.mode !== 'openai_compatible')) {
+        this.el.cfgAdvancedDetails.open = true;
+      }
+      this._updateAdvancedPreview();
+
+      if (cfg.persona) {
+        this._applyPersonaUI(cfg.persona);
+      }
 
       this.el.demoBadge.classList.toggle('hidden', !cfg.demo_mode);
       if (cfg.demo_mode) {
@@ -1099,7 +1610,7 @@
         const text = ev.text || ev.message || '';
         if (text) {
           this._lastSpeakTimestamp = Date.now();
-          this._showSubtitle('AGENT', text, true);
+          this._showSubtitle(this._getPersonaSpeakerLabel(), text, true);
           if (this.voice) {
             this.voice.speak(text, ev.audio_url || (this.config && this.config.tts_audio_url) || '');
           }
@@ -1124,8 +1635,9 @@
       if (type === 'assistant_reply') {
         const reply = ev.text || ev.reply || ev.content || '';
         if (reply) {
-          this._appendFeed('AGENT', reply, 'assistant');
-          this._showSubtitle('AGENT', reply, false);
+          const speaker = this._getPersonaSpeakerLabel();
+          this._appendFeed(speaker, reply, 'assistant');
+          this._showSubtitle(speaker, reply, false);
           // Speak reply if speak() tool wasn't just called within last 2 seconds
           if (Date.now() - this._lastSpeakTimestamp > 2000 && this.voice && this.voice.enabled) {
             this.voice.speak(reply, (this.config && this.config.tts_audio_url) || '');
@@ -1328,6 +1840,9 @@
       this.el.settingsBackdrop.classList.remove('hidden');
       this.el.settingsDrawer.classList.add('open');
       this.el.settingsDrawer.setAttribute('aria-hidden', 'false');
+      if (this.el.settingsForm) {
+        this.el.settingsForm.scrollTop = 0;
+      }
     }
 
     _closeSettings() {
@@ -1338,6 +1853,8 @@
 
     _buildConfigPatch(extra) {
       const patch = {
+        provider_preset: this.selectedProviderPreset,
+        persona: this.activePersona,
         mode: this.el.cfgMode.value,
         base_url: this.el.cfgBaseUrl.value.trim(),
         model_name: this.el.cfgModelName.value.trim(),

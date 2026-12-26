@@ -27,6 +27,125 @@ DEFAULT_SYSTEM_PROMPT = (
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 
+PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
+    "gemini": {
+        "id": "gemini",
+        "label": "Google Gemini",
+        "mode": "openai_compatible",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "default_model": "gemini-2.5-flash",
+        "models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+        "requires_key": True,
+        "key_hint": "Paste your Google AI Studio Gemini API key",
+    },
+    "openrouter": {
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "mode": "openai_compatible",
+        "base_url": "https://openrouter.ai/api/v1",
+        "default_model": "google/gemini-2.5-flash",
+        "models": [
+            "google/gemini-2.5-flash",
+            "anthropic/claude-3.5-sonnet",
+            "openai/gpt-4o-mini",
+            "meta-llama/llama-3.3-70b-instruct:free",
+        ],
+        "requires_key": True,
+        "key_hint": "Paste your OpenRouter API key (sk-or-...)",
+    },
+    "groq": {
+        "id": "groq",
+        "label": "Groq",
+        "mode": "openai_compatible",
+        "base_url": "https://api.groq.com/openai/v1",
+        "default_model": "llama-3.3-70b-versatile",
+        "models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        "requires_key": True,
+        "key_hint": "Paste your Groq API key (gsk_...)",
+    },
+    "openai": {
+        "id": "openai",
+        "label": "OpenAI",
+        "mode": "openai_compatible",
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-4o-mini",
+        "models": ["gpt-4o-mini", "gpt-4o", "o4-mini"],
+        "requires_key": True,
+        "key_hint": "Paste your OpenAI API key (sk-...)",
+    },
+    "ollama": {
+        "id": "ollama",
+        "label": "Ollama (Local)",
+        "mode": "openai_compatible",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "default_model": "llama3.2",
+        "models": ["llama3.2", "qwen2.5:7b", "huihui_ai/qwen3.5-abliterated:4B"],
+        "requires_key": False,
+        "key_hint": "No key needed for local Ollama",
+    },
+    "custom": {
+        "id": "custom",
+        "label": "Custom / Proxy",
+        "mode": "openai_compatible",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "default_model": "llama3.2",
+        "models": [],
+        "requires_key": False,
+        "key_hint": "Any OpenAI-compatible URL, Agent Zero, or Hermes",
+    },
+}
+
+PERSONA_CATALOG: dict[str, dict[str, Any]] = {
+    "swarm": {
+        "id": "swarm",
+        "name": "RoomTwin Swarm",
+        "short": "Swarm",
+        "color": "#00f0ff",
+        "tagline": "Unified spatial coordinator",
+        "prompt_addon": (
+            "Act as RoomTwin Swarm, a unified multi-agent spatial coordinator. "
+            "Synthesize room perception, pathfinding, object inspection, and web research "
+            "into crisp, decisive, well-orchestrated actions and concise status reports."
+        ),
+    },
+    "ada": {
+        "id": "ada",
+        "name": "Ada Lovelace",
+        "short": "Ada",
+        "color": "#c084fc",
+        "tagline": "Creative spatial architect",
+        "prompt_addon": (
+            "Act as Ada Lovelace, a warm, insightful, analytical, and creative embodied companion. "
+            "Connect spatial geometry, room ergonomics, and imaginative ideas with graceful clarity "
+            "while staying strictly grounded in real tool observations."
+        ),
+    },
+    "turing": {
+        "id": "turing",
+        "name": "Alan Turing",
+        "short": "Turing",
+        "color": "#10b981",
+        "tagline": "Systems & security analyst",
+        "prompt_addon": (
+            "Act as Alan Turing, a crisp, logical systems and security analyst. "
+            "Deliver precision spatial reasoning, exact measurements, clear diagnostics, "
+            "and direct evidence-backed conclusions without unnecessary filler."
+        ),
+    },
+    "knuth": {
+        "id": "knuth",
+        "name": "Donald Knuth",
+        "short": "Knuth",
+        "color": "#ffb020",
+        "tagline": "Master engineer & builder",
+        "prompt_addon": (
+            "Act as Donald Knuth, a methodical, thorough master engineer and builder. "
+            "Approach spatial navigation, object analysis, and technical tasks with algorithmic "
+            "precision, structured explanations, and craftsmanship."
+        ),
+    },
+}
+
 
 def mask_api_key(api_key: str) -> str:
     """Return a masked representation of an API key without leaking the secret."""
@@ -55,6 +174,8 @@ class AppConfig(BaseModel):
     """Runtime configuration for RoomTwin Agent."""
 
     mode: Literal["openai_compatible", "agent_zero", "hermes"] = "openai_compatible"
+    provider_preset: str = "gemini"
+    persona: str = "swarm"
     base_url: str = "http://127.0.0.1:11434/v1"
     api_key: str = ""
     model_name: str = "llama3.2"
@@ -63,6 +184,22 @@ class AppConfig(BaseModel):
     demo_mode: bool = False
     auto_zoom_laptop: bool = True
     tts_audio_url: str = ""
+
+    @field_validator("provider_preset", mode="before")
+    @classmethod
+    def _normalize_provider_preset(cls, value: Any) -> str:
+        if value is None or not str(value).strip():
+            return "gemini"
+        key = str(value).strip().lower()
+        return key if key in PROVIDER_PRESETS else "custom"
+
+    @field_validator("persona", mode="before")
+    @classmethod
+    def _normalize_persona(cls, value: Any) -> str:
+        if value is None or not str(value).strip():
+            return "swarm"
+        key = str(value).strip().lower()
+        return key if key in PERSONA_CATALOG else "swarm"
 
     @field_validator("max_steps", mode="before")
     @classmethod
@@ -225,6 +362,8 @@ class ConfigStore:
         cfg = self.load()
         return {
             "mode": cfg.mode,
+            "provider_preset": cfg.provider_preset,
+            "persona": cfg.persona,
             "base_url": cfg.base_url,
             "model_name": cfg.model_name,
             "system_prompt": cfg.system_prompt,

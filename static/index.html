@@ -84,8 +84,9 @@
           <span>Grid Overlay</span>
         </button>
 
-        <button type="button" class="hud-btn btn-icon-only" id="btn-open-settings" title="Settings &amp; BYOK LLM Configuration" aria-label="Open Settings">
+        <button type="button" class="hud-btn btn-settings-trigger" id="btn-open-settings" title="Settings &amp; BYOK LLM Configuration" aria-label="Open Settings">
           <svg viewBox="0 0 24 24" class="btn-icon" aria-hidden="true"><path d="M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm7.4-3a7.4 7.4 0 0 0-.1-1l2-1.6-2-3.4-2.4 1a7.4 7.4 0 0 0-1.7-1L14.8 3h-5.6l-.4 2.9a7.4 7.4 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.4 7.4 0 0 0 1.7 1l.4 2.9h5.6l.4-2.9a7.4 7.4 0 0 0 1.7-1l2.4 1 2-3.4-2-1.6c.1-.3.1-.7.1-1z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+          <span class="settings-btn-label">BYOK / LLM</span>
         </button>
       </div>
     </header>
@@ -282,9 +283,32 @@
         <div class="voice-bars" id="subtitle-voice-bars" aria-hidden="true">
           <span></span><span></span><span></span><span></span><span></span>
         </div>
-        <span class="subtitle-role" id="subtitle-role">AGENT</span>
+        <span class="subtitle-role" id="subtitle-role">ROOMTWIN SWARM</span>
         <span class="subtitle-text" id="subtitle-text"></span>
         <button type="button" class="text-mini-btn hidden" id="btn-stop-tts" title="Stop speech">Stop</button>
+      </div>
+
+      <!-- Cyberdeck Persona Switcher (1-Tap Agent Selection) -->
+      <div class="persona-switcher glass-panel" id="persona-switcher" role="group" aria-label="Cyberdeck Persona Switcher">
+        <div class="persona-pills-row">
+          <button type="button" class="persona-pill active" data-persona="swarm" style="--pill-color: #00f0ff" aria-pressed="true" title="RoomTwin Swarm — Unified spatial coordinator">
+            <span class="persona-dot"></span>
+            <span>Swarm</span>
+          </button>
+          <button type="button" class="persona-pill" data-persona="ada" style="--pill-color: #c084fc" aria-pressed="false" title="Ada Lovelace — Creative spatial architect">
+            <span class="persona-dot"></span>
+            <span>Ada</span>
+          </button>
+          <button type="button" class="persona-pill" data-persona="turing" style="--pill-color: #10b981" aria-pressed="false" title="Alan Turing — Systems &amp; security analyst">
+            <span class="persona-dot"></span>
+            <span>Turing</span>
+          </button>
+          <button type="button" class="persona-pill" data-persona="knuth" style="--pill-color: #ffb020" aria-pressed="false" title="Donald Knuth — Master engineer &amp; builder">
+            <span class="persona-dot"></span>
+            <span>Knuth</span>
+          </button>
+        </div>
+        <span class="persona-tagline" id="persona-tagline">Unified spatial coordinator</span>
       </div>
 
       <form class="prompt-bar glass-panel" id="prompt-form">
@@ -325,18 +349,38 @@
       </div>
 
       <form class="drawer-body" id="settings-form">
+        <!-- 1-Tap BYOK Provider Preset Grid -->
         <div class="form-group">
-          <label for="cfg-mode">LLM Provider Mode</label>
-          <select id="cfg-mode" class="form-control">
-            <option value="openai_compatible">openai_compatible (Ollama / OpenAI / OpenRouter / Groq / Gemini / vLLM)</option>
-            <option value="agent_zero">agent_zero (Agent Zero HTTP/Webhook Proxy)</option>
-            <option value="hermes">hermes (Hermes Gateway / CLI)</option>
-          </select>
-        </div>
-
-        <div class="form-group">
-          <label for="cfg-base-url">Base URL</label>
-          <input type="text" id="cfg-base-url" class="form-control" placeholder="http://127.0.0.1:11434/v1" autocomplete="off" />
+          <div class="label-row">
+            <label>Quick Provider Setup (1-Tap BYOK)</label>
+            <span class="preset-active-pill" id="cfg-preset-badge">Google Gemini</span>
+          </div>
+          <div class="provider-preset-grid" id="provider-preset-grid" role="group" aria-label="BYOK Provider Presets">
+            <button type="button" class="provider-preset-btn active" data-provider="gemini" aria-pressed="true">
+              <span class="provider-preset-name">Gemini</span>
+              <span class="provider-preset-sub">AI Studio</span>
+            </button>
+            <button type="button" class="provider-preset-btn" data-provider="openrouter" aria-pressed="false">
+              <span class="provider-preset-name">OpenRouter</span>
+              <span class="provider-preset-sub">Multi-Model</span>
+            </button>
+            <button type="button" class="provider-preset-btn" data-provider="groq" aria-pressed="false">
+              <span class="provider-preset-name">Groq</span>
+              <span class="provider-preset-sub">Ultra-Fast</span>
+            </button>
+            <button type="button" class="provider-preset-btn" data-provider="openai" aria-pressed="false">
+              <span class="provider-preset-name">OpenAI</span>
+              <span class="provider-preset-sub">GPT / o4</span>
+            </button>
+            <button type="button" class="provider-preset-btn" data-provider="ollama" aria-pressed="false">
+              <span class="provider-preset-name">Ollama</span>
+              <span class="provider-preset-sub">Local</span>
+            </button>
+            <button type="button" class="provider-preset-btn" data-provider="custom" aria-pressed="false">
+              <span class="provider-preset-name">Custom</span>
+              <span class="provider-preset-sub">URL / Proxy</span>
+            </button>
+          </div>
         </div>
 
         <div class="form-group">
@@ -345,21 +389,50 @@
             <span class="key-status-badge" id="cfg-api-key-status">Not set</span>
           </div>
           <div class="key-input-row">
-            <input type="password" id="cfg-api-key" class="form-control" placeholder="Enter new API key to save or replace..." autocomplete="new-password" />
+            <input type="password" id="cfg-api-key" class="form-control" placeholder="Paste your Google AI Studio Gemini API key" autocomplete="new-password" />
             <button type="button" class="hud-btn btn-danger-outline" id="btn-clear-key" title="Remove stored API key">Clear Key</button>
           </div>
-          <small class="form-hint">Raw secrets are never returned by the server. Leave blank to keep existing key.</small>
+          <small class="form-hint" id="cfg-api-key-hint">Paste your Google AI Studio Gemini API key. Raw secrets are never returned by the server.</small>
         </div>
 
-        <div class="form-row-2">
-          <div class="form-group">
+        <div class="form-group">
+          <div class="label-row">
             <label for="cfg-model-name">Model Name</label>
-            <input type="text" id="cfg-model-name" class="form-control" placeholder="llama3.2" autocomplete="off" />
+            <span class="form-hint" id="cfg-model-hint">Popular models ready</span>
           </div>
-          <div class="form-group">
-            <label for="cfg-max-steps">Max Agent Steps (1–15)</label>
-            <input type="number" id="cfg-max-steps" class="form-control" min="1" max="15" value="6" />
+          <div class="model-input-row">
+            <input type="text" id="cfg-model-name" class="form-control" list="cfg-model-suggestions" placeholder="gemini-2.5-flash" autocomplete="off" />
+            <datalist id="cfg-model-suggestions"></datalist>
+            <button type="button" class="hud-btn btn-secondary btn-fetch-models" id="btn-fetch-models" title="Query GET /models on the configured provider using your saved or entered key">Fetch Models</button>
           </div>
+        </div>
+
+        <!-- Advanced Mode & Base URL (auto-filled by presets, editable for power users) -->
+        <details class="advanced-settings" id="cfg-advanced-details">
+          <summary class="advanced-summary">
+            <span>Advanced (Mode &amp; Base URL)</span>
+            <span class="advanced-preview" id="cfg-advanced-preview">openai_compatible</span>
+          </summary>
+          <div class="advanced-body">
+            <div class="form-group">
+              <label for="cfg-mode">LLM Provider Mode</label>
+              <select id="cfg-mode" class="form-control">
+                <option value="openai_compatible">openai_compatible (Ollama / OpenAI / OpenRouter / Groq / Gemini / vLLM)</option>
+                <option value="agent_zero">agent_zero (Agent Zero HTTP/Webhook Proxy)</option>
+                <option value="hermes">hermes (Hermes Gateway / CLI)</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label for="cfg-base-url">Base URL</label>
+              <input type="text" id="cfg-base-url" class="form-control" placeholder="https://generativelanguage.googleapis.com/v1beta/openai" autocomplete="off" />
+            </div>
+          </div>
+        </details>
+
+        <div class="form-group">
+          <label for="cfg-max-steps">Max Agent Steps (1–15)</label>
+          <input type="number" id="cfg-max-steps" class="form-control" min="1" max="15" value="6" />
         </div>
 
         <div class="form-group">
